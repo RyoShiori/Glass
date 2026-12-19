@@ -5,7 +5,8 @@
 /*
  * Apple SIO coprocessor DMA wire protocol & T8110 3-level 42-bit DART helpers.
  *
- * Matches Linux drivers/dma/apple-sio.c and drivers/iommu/apple-dart.c:
+ * Matches Linux drivers/dma/apple-sio.c (SPDX: GPL-2.0-only OR MIT) and
+ * Glass AppleDartT8110DomainCore.h (MIT) for the T8110 3-level DART format:
  *   - RTKit application endpoint 0x20 (EP_SIO)
  *   - 64-bit SIO message layout:
  *       bits [ 7: 0] = sio_ep (channel number or param high byte)

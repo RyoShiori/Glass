@@ -49,6 +49,7 @@
 #define DART_T8110_ERROR_ADDR_LO     0x0170u
 #define DART_T8110_ERROR_ADDR_HI     0x0174u
 #define DART_T8110_STREAM_ENABLE     0x0c00u
+#define DART_T8110_STREAM_DISABLE    0x0c20u
 #define DART_T8110_TCR(sid)          (0x1000u + (sid) * 4u)
 #define DART_T8110_TCR_TXEN          UINT32_C(0x00000001)
 #define DART_T8110_TTBR(sid)         (0x1400u + (sid) * 4u)
@@ -133,6 +134,7 @@ typedef struct _DP_AUDIO_SIO {
     BOOLEAN                     Initialized;
     BOOLEAN                     Booted;
     BOOLEAN                     Crashed;
+    BOOLEAN                     DartInstalled;
     APPLE_ADT_SIO_DPAUDIO_INFO  Adt;
 
     /* Mapped MMIO: SIO ASC (reg[0], mbox at +0x8000) and shared dart-sio */

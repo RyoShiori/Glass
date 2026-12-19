@@ -1,4 +1,13 @@
 /* SPDX-License-Identifier: MIT */
+/*
+ * SIO-DMA backend for AppleDpAudio (M1-M3 / T6030 external DP/HDMI audio).
+ *
+ * Ownership note: drivers/AppleSio (NTAS0013) is currently a KMDF shell that
+ * returns STATUS_NOT_IMPLEMENTED. Until AppleSio implements full hardware
+ * bring-up and a shared channel-broker interface, this backend is the sole
+ * owner of the SIO ASC RTKit session and dart-sio SID 0 (leaving shared
+ * dart-sio SID 2 / MCA0 untouched).
+ */
 #include "AppleDpAudio.h"
 
 #include <ntstrsafe.h>
@@ -197,16 +206,40 @@ static VOID DpSioDartInstallSid0(PDP_AUDIO_SIO Sio)
     UINT32 Ttbr = ntasi_sio_dart_encode_ttbr((UINT64)Sio->L0Table.Pa.QuadPart);
     volatile UCHAR *Base = (volatile UCHAR *)Sio->DartVa;
 
-    /* Program ONLY SID 0 (SIO). Never touch SID 2 (MCA0) or STREAM_DISABLE.
-     * STREAM_ENABLE (0x0c00) is write-1-to-enable on dart,t8110. */
+    /* Program ONLY the SIO SID (SID 0 on T6030). Never touch SID 2 (MCA0).
+     * STREAM_ENABLE (0x0c00) is write-1-to-enable per stream bit on dart,t8110. */
     KeMemoryBarrier();
     WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TTBR(Sid)), Ttbr);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TCR(Sid)),
                          NTASI_SIO_DART_TCR_42BIT_TXEN);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_STREAM_ENABLE),
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_STREAM_ENABLE + ((Sid >> 5) * 4u)),
                          UINT32_C(1) << (Sid & 31u));
     KeMemoryBarrier();
     DpSioDartFlushSid0(Sio);
+    Sio->DartInstalled = TRUE;
+}
+
+static VOID DpSioDartUninstallSid0(PDP_AUDIO_SIO Sio)
+{
+    UINT32 Sid;
+    volatile UCHAR *Base;
+
+    if (Sio == NULL || !Sio->DartInstalled || Sio->DartVa == NULL)
+        return;
+
+    Sid = Sio->Adt.SioDartSid & 0xFFu;
+    Base = (volatile UCHAR *)Sio->DartVa;
+
+    /* Disable ONLY the SIO SID (SID 0 on T6030), leaving shared dart-sio
+     * streams (e.g. SID 2 / MCA0) untouched. STREAM_DISABLE (0x0c20) is
+     * write-1-to-disable per stream bit on dart,t8110. */
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_STREAM_DISABLE + ((Sid >> 5) * 4u)),
+                         UINT32_C(1) << (Sid & 31u));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TCR(Sid)), 0u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + DART_T8110_TTBR(Sid)), 0u);
+    KeMemoryBarrier();
+    DpSioDartFlushSid0(Sio);
+    Sio->DartInstalled = FALSE;
 }
 
 /* ---- ASC & RTKit callbacks for SIO ---- */
@@ -979,11 +1012,38 @@ VOID DpSioReleaseHardware(PDP_AUDIO_DEVICE Dev)
     PDP_AUDIO_SIO Sio = &Dev->Sio;
     ULONG i;
 
+    /* 1. Terminate any active SIO audio channels while timer/ASC/DART are still live. */
+    for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
+        if (Dev->Ports[i].SioRunning)
+            DpSioStopPortDma(&Dev->Ports[i]);
+    }
+
+    /* 2. Synchronously delete the poll timer so no DPC touches ASC/DART during teardown. */
     if (Sio->PollTimer != NULL) {
         ExDeleteTimer(Sio->PollTimer, TRUE, TRUE, NULL);
         Sio->PollTimer = NULL;
         Sio->TimerRunning = FALSE;
     }
+
+    /* 3. Quiesce and halt the SIO ASC coprocessor BEFORE disabling DART or freeing
+     *    page tables / DMA buffers so a still-running SIO cannot DMA through freed tables. */
+    if (Sio->AscVa != NULL) {
+        if (Sio->Booted && !Sio->Crashed) {
+            (VOID)ntasi_rtkit_runtime_sleep_drain_application(&Sio->Rtkit);
+        }
+        {
+            ULONG Ctrl = DpSioAscCpuRead32(Sio, NTASI_ASC_CPU_CONTROL);
+            if ((Ctrl & NTASI_ASC_CPU_CONTROL_START) != 0u) {
+                DpSioAscCpuWrite32(Sio, NTASI_ASC_CPU_CONTROL,
+                                   Ctrl & ~NTASI_ASC_CPU_CONTROL_START);
+                KeMemoryBarrier();
+            }
+        }
+    }
+
+    /* 4. Disable SIO-DART translation on ONLY the SIO SID and flush its TLB
+     *    before unmapping MMIO or freeing L0Table / PtPool / firmware / shmem. */
+    DpSioDartUninstallSid0(Sio);
 
     Sio->Booted = FALSE;
     Sio->Initialized = FALSE;
@@ -1019,6 +1079,7 @@ NTSTATUS DpSioD0Entry(PDP_AUDIO_DEVICE Dev)
         (DpSioAscCpuRead32(Sio, NTASI_ASC_CPU_CONTROL) & NTASI_ASC_CPU_CONTROL_START) == 0u) {
         Sio->Booted = FALSE;
         Sio->Crashed = FALSE;
+        Sio->DartInstalled = FALSE;
         for (i = 0; i < Sio->RtkBufCount && i < DP_AUDIO_SIO_MAX_RTK_BUFS; ++i)
             DpSioFreeContig(&Sio->RtkBufs[i]);
         Sio->RtkBufCount = 0u;

@@ -734,6 +734,9 @@ static NTSTATUS DpAudioEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resourc
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     Dev->HardwareReady = FALSE;
+    /* Shut down SIO ASC and disable SIO-DART SID 0 BEFORE freeing port DMA rings. */
+    if (Dev->Backend == DP_AUDIO_BACKEND_SIO)
+        DpSioReleaseHardware(Dev);
     for (i = 0; i < DP_AUDIO_MAX_PORTS; ++i) {
         PDP_AUDIO_PORT Port = &Dev->Ports[i];
         DpAudioPortReleaseRing(Port);
@@ -745,8 +748,6 @@ static NTSTATUS DpAudioEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resourc
         Port->Present = FALSE;
         Port->Interrupt = NULL;
     }
-    if (Dev->Backend == DP_AUDIO_BACKEND_SIO)
-        DpSioReleaseHardware(Dev);
     return STATUS_SUCCESS;
 }
 
