@@ -1537,6 +1537,12 @@ static int T6050FirmwareCtl(void *Context, unsigned int Start)
         }
     }
     RegWrite32(cpuCtrl, T6050_ATC_CPU_CONTROL, (uint32_t)~T6050_ATC_CPU_RUN);
+    if (port->T6050FwDataSaved != NULL) {
+        const uint32_t *src = (const uint32_t *)port->T6050FwDataSaved;
+        for (uint32_t off = 0u; off < T6050_ATC_FW_DATA_SIZE; off += 4u) {
+            RegWrite32(fwData, off, src[off >> 2]);
+        }
+    }
     port->T6050FwRunning = FALSE;
     return 0;
 }
@@ -1656,6 +1662,20 @@ static void T6050ComboStop(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_ST
         }
         (void)APPLE_T6050_USB_RUN(&plat, apple_t6050_cio_shutdown);
         Port->T6050CioPrepared = FALSE;
+    } else if (Port->Core != NULL &&
+               Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+               (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu) {
+        if (!Port->ProxyUsb4Only && Port->Pipe != NULL &&
+            (RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u) != 0x42u) {
+            (void)apple_t6050_usb3_pipe_stop(&ioOps, T6050QuiesceNoop, NULL);
+            Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+        }
+        if (Port->CoreLen >= T6050_ATC_CPU_CTRL_BANK_OFF + T6050_ATC_CPU_CONTROL + 4u &&
+            (RegRead32(Port->Core + T6050_ATC_CPU_CTRL_BANK_OFF, T6050_ATC_CPU_CONTROL) &
+             T6050_ATC_CPU_RUN) != 0u) {
+            Port->T6050FwRunning = TRUE;
+        }
+        (void)APPLE_T6050_USB_RUN(&plat, apple_t6050_usb3_shutdown);
     }
 }
 
@@ -2134,6 +2154,26 @@ static NTSTATUS AtcPhyConfigureModeT6050(
     }
 
     if (Mode == APPLE_TYPEC_MODE_USB3) {
+        if (!Port->T6050Usb3Prepared && !Port->T6050CioPrepared &&
+            Port->Core != NULL &&
+            Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+            Port->CoreLen >= T6050_ATC_CPU_CTRL_BANK_OFF + T6050_ATC_CPU_CONTROL + 4u &&
+            (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu &&
+            (!Port->ProxyUsb4Only && Port->Pipe != NULL &&
+             (RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u) == 0x10u) &&
+            (RegRead32(Port->Core + T6050_ATC_CPU_CTRL_BANK_OFF, T6050_ATC_CPU_CONTROL) &
+             T6050_ATC_CPU_RUN) != 0u) {
+            Port->T6050Usb3Prepared = TRUE;
+            Port->T6050FwRunning = TRUE;
+            Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+            Port->ActivePhyMode = Mode;
+            Port->ActiveFlipped = Flipped;
+            Port->ReconfigCount++;
+            Port->LastError = 0;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): adopted live USB3 PHY session (flip=%u mux=0x%x)\n",
+                      Port->PortIndex, Flipped ? 1u : 0u, RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+            return STATUS_SUCCESS;
+        }
         T6050ComboStop(Ctx, Port);
         uint32_t errCode = Flipped
                                ? T6050RunSteps(Port, &plat, apple_t6050_usb3_init_reverse,
@@ -4157,6 +4197,14 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     }
     /* Fence: a hardware IOCTL already past its Stopping check finishes here (README Q4). */
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Profile != NULL && ctx->Profile->IsT6050ComboPhy) {
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (ctx->Ports[p].Present) {
+                T6050ComboStop(ctx, &ctx->Ports[p]);
+                ctx->Ports[p].ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+            }
+        }
+    }
     WdfWaitLockAcquire(ctx->DpLock, NULL);
     WdfWaitLockRelease(ctx->DpLock);
     if (TargetState != WdfPowerDeviceD0) {
