@@ -58,6 +58,7 @@
 #define NTASI_CS42L84_REG_DEVID   0x0000u /* 3 bytes: 0x0000..0x0002 */
 #define NTASI_CS42L84_REG_REVID   0x73FEu
 #define NTASI_CS42L84_REG_FRZ_CTL 0x0006u
+#define NTASI_CS42L84_FRZ_CTL_ENGAGE 0x01u
 
 /* -- interrupt / status ------------------------------------------------- */
 
@@ -247,10 +248,10 @@
 #define NTASI_CS42L84_ASP_FSYNC_CTL3_PERIOD_HI_MASK  0x1Fu
 #define NTASI_CS42L84_REG_ASP_DATA_CTL     0x5018u
 
-#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u /* NEVER written non-zero */
+#define NTASI_CS42L84_REG_ASP_RX_EN        0x5020u
+#define NTASI_CS42L84_ASP_RX_STEREO        0x03u
 #define NTASI_CS42L84_REG_ASP_TX_EN        0x5024u
 #define NTASI_CS42L84_ASP_TX_EN_CH1        0x01u
-#define NTASI_CS42L84_ASP_RX_STEREO         0x03u
 
 #define NTASI_CS42L84_REG_ASP_RX_CH1_CTL1  0x5028u
 #define NTASI_CS42L84_REG_ASP_RX_CH1_CTL2  0x5029u
@@ -361,11 +362,22 @@ int ntasi_cs42l84_fsync_regs(uint32_t bclk, uint32_t sample_rate,
  */
 int ntasi_cs42l84_audit_script(const struct ntasi_cs42l84_write *writes,
                                size_t count);
+
+/* Separate output auditor: accepts only the fixed stereo headphone RX route,
+ * atomic FRZ_CTL-latched 0 dB unity-gain DAC volume, and DAC unmute. */
 int ntasi_cs42l84_audit_headphone_script(const struct ntasi_cs42l84_write *writes,
                                          size_t count);
+
+/* Full headphone playback start (framing + 0 dB DAC + ASP RX + PLL). */
 int ntasi_cs42l84_build_headphone_start(struct ntasi_cs42l84_write *out,
                                         size_t capacity, size_t *out_count,
                                         size_t *out_split);
+
+/* Incremental headphone enable when the 48 kHz / 3.072 MHz PLL is already active. */
+int ntasi_cs42l84_build_headphone_enable(struct ntasi_cs42l84_write *out,
+                                         size_t capacity, size_t *out_count);
+
+/* Silence and tear down the headphone DAC/ASP RX path (leaves ADC/PLL untouched). */
 int ntasi_cs42l84_build_headphone_stop(struct ntasi_cs42l84_write *out,
                                        size_t capacity, size_t *out_count);
 
@@ -449,5 +461,13 @@ int ntasi_cs42l84_build_capture_start(const struct ntasi_cs42l84_capture_params 
  * stop the PLL.  Safe to run at any time. */
 int ntasi_cs42l84_build_capture_stop(struct ntasi_cs42l84_write *out,
                                      size_t capacity, size_t *out_count);
+
+/* Incremental capture enable/disable when the 48 kHz / 3.072 MHz PLL is shared
+ * with active headphone playback. */
+int ntasi_cs42l84_build_capture_enable(const struct ntasi_cs42l84_capture_params *p,
+                                       struct ntasi_cs42l84_write *out,
+                                       size_t capacity, size_t *out_count);
+int ntasi_cs42l84_build_capture_disable(struct ntasi_cs42l84_write *out,
+                                        size_t capacity, size_t *out_count);
 
 #endif /* NTASI_APPLE_CS42L84_CORE_H */

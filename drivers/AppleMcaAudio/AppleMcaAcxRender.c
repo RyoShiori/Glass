@@ -52,6 +52,7 @@
 /* {2f6c9d18-47ab-4e05-9c73-8a1d2b5e6f40} -- AppleMcaAudio render circuit */
 DEFINE_GUID(GUID_APPLE_MCA_SPEAKER_COMPONENT, 0x2f6c9d18, 0x47ab, 0x4e05, 0x9c, 0x73,
             0x8a, 0x1d, 0x2b, 0x5e, 0x6f, 0x40);
+/* {07dcfabf-8715-4a6f-9ccf-27637948af19} -- AppleMcaAudio headphone circuit */
 DEFINE_GUID(GUID_APPLE_MCA_HEADPHONE_COMPONENT, 0x07dcfabf, 0x8715, 0x4a6f, 0x9c, 0xcf,
             0x27, 0x63, 0x79, 0x48, 0xaf, 0x19);
 
@@ -88,7 +89,7 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
      * restarts every few milliseconds.
      */
     ULONG              CurrentPacket;   /* the packet being rendered now */
-    ULONGLONG          ReadyMask; /* bit zero is CurrentPacket */
+    ULONGLONG          ReadyMask;       /* bit 0 is CurrentPacket */
 
     /*
      * End of stream.  The OS may set it once; a second call after it must be
@@ -97,7 +98,8 @@ typedef struct _NTASI_MCA_RENDER_STREAM_CONTEXT {
      * of the stream and is not played.
      */
     BOOLEAN            EosSeen;
-    BOOLEAN            PacketMode; /* latched on the first accepted release */
+    BOOLEAN            PacketMode;      /* latched on first accepted release */
+    BOOLEAN            IsHeadphone;
     ULONG              EosPacket;
     ULONG              EosLength;
 
@@ -205,11 +207,12 @@ static NTSTATUS AppleMcaCreateRenderFormatList(WDFDEVICE Device,
  * client cannot replay stale audio. Once a release arrives, PacketMode
  * latches and enforces the ready mask through underruns.
  */
-ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
-                                   ULONG Frames)
+ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Headphones,
+                                   int32_t *Out, ULONG Frames)
 {
-    PNTASI_MCA_RENDER_STREAM_CONTEXT ctx =
-        (PNTASI_MCA_RENDER_STREAM_CONTEXT)Adapter->AcxRenderStreamContext;
+    PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = (PNTASI_MCA_RENDER_STREAM_CONTEXT)(
+        Headphones ? Adapter->AcxHeadphoneStreamContext
+                   : Adapter->AcxRenderStreamContext);
     PUCHAR out = (PUCHAR)Out;
     ULONG remaining;
     ULONG real_frames = 0;
@@ -259,12 +262,11 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         /*
          * If the OS is driving packet handshakes via EvtAcxStreamSetRenderPacket
          * (PacketMode == TRUE), only read packets it has released within
-         * the active ring window (wrap-safe).  In standard WaveRT notification
-         * mode (BUFFER_WITH_NOTIFICATION), audiosrv writes directly into the
-         * mapped circular packet buffers on each NotifyPacketComplete without
-         * calling SetRenderPacket, matching Microsoft's CRenderStreamEngine::
-         * ProcessPacket() sample; in that mode read directly from the zero-
-         * initialised packet buffers.
+         * the active ring window.  In standard WaveRT notification mode
+         * (BUFFER_WITH_NOTIFICATION), audiosrv writes directly into the mapped
+         * circular packet buffers on each NotifyPacketComplete without calling
+         * SetRenderPacket; zero consumed bytes after copy so a stalled client
+         * cannot replay stale audio.
          */
         if (!ctx->PacketMode || (ctx->ReadyMask & 1ULL) != 0ULL) {
             have_client_data = TRUE;
@@ -292,8 +294,9 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         pkt_base = ctx->PacketBuffers[packet_index] + ctx->PacketOffsets[packet_index];
         if (copy_bytes > 0u) {
             RtlCopyMemory(out, pkt_base + in_packet, copy_bytes);
-            if (!ctx->PacketMode)
+            if (!ctx->PacketMode) {
                 RtlZeroMemory(pkt_base + in_packet, copy_bytes);
+            }
             real_frames += copy_bytes / NTASI_MCA_RENDER_FRAME_BYTES;
         }
         if (copy_bytes < chunk) {
@@ -303,6 +306,7 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, int32_t *Out,
         remaining -= chunk;
         ctx->ReadOffset += chunk;
         ctx->FramesRendered += chunk / NTASI_MCA_RENDER_FRAME_BYTES;
+
         if (chunk == available) {
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
             ULONG completed = ctx->CurrentPacket;
@@ -363,7 +367,11 @@ static NTSTATUS AppleMcaEvtRenderStreamReleaseHardware(ACXSTREAM Stream)
     if (ctx == NULL || ctx->Adapter == NULL)
         return STATUS_SUCCESS;
 
-    AppleMcaRenderStop(ctx->Adapter);
+    if (ctx->IsHeadphone) {
+        AppleMcaHeadphoneStop(ctx->Adapter);
+    } else {
+        AppleMcaRenderStop(ctx->Adapter);
+    }
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->ReadOffset = 0;
     ctx->CurrentPacket = 0;
@@ -378,10 +386,15 @@ static NTSTATUS AppleMcaEvtRenderStreamReleaseHardware(ACXSTREAM Stream)
 }
 
 /* Caller holds CaptureLock. Publish demand against amplifier activation. */
-static VOID AppleMcaSetRenderDemandLocked(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Running)
+static VOID AppleMcaSetRenderDemandLocked(PNTASI_MCA_ADAPTER Adapter,
+                                          BOOLEAN Headphones, BOOLEAN Running)
 {
     WdfSpinLockAcquire(Adapter->HwLock);
-    Adapter->AcxRenderStreamRunning = Running;
+    if (Headphones) {
+        Adapter->AcxHeadphoneStreamRunning = Running;
+    } else {
+        Adapter->AcxRenderStreamRunning = Running;
+    }
     WdfSpinLockRelease(Adapter->HwLock);
 }
 
@@ -394,23 +407,25 @@ static NTSTATUS AppleMcaEvtRenderStreamRun(ACXSTREAM Stream)
         return STATUS_INVALID_DEVICE_STATE;
 
     /*
-     * Mark the stream live BEFORE the hardware starts unless on J316s:
-     * on J316s the clock and ADMAC must run during codec PLL setup, so leave
-     * the client cursor parked until Run succeeds (otherwise the refill can
-     * consume pre-roll, even EOS, into a still-muted route).
+     * Mark speaker streams live BEFORE hardware starts so pre-roll is consumed
+     * immediately.  For headphones, cluster-2 clock and ADMAC start before
+     * CS42L84 PLL lock + unmute, so hold ctx->Running FALSE until Start succeeds
+     * to avoid draining pre-roll into a muted DAC.
      */
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-    ctx->Running = !ctx->Adapter->J316s;
-    AppleMcaSetRenderDemandLocked(ctx->Adapter, TRUE);
+    ctx->Running = !ctx->IsHeadphone;
+    AppleMcaSetRenderDemandLocked(ctx->Adapter, ctx->IsHeadphone, TRUE);
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
-    status = AppleMcaRenderStart(ctx->Adapter, ctx->SampleRate);
+    status = ctx->IsHeadphone
+                 ? AppleMcaHeadphoneStart(ctx->Adapter, ctx->SampleRate)
+                 : AppleMcaRenderStart(ctx->Adapter, ctx->SampleRate);
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     if (NT_SUCCESS(status)) {
         ctx->Running = TRUE;
     } else {
         ctx->Running = FALSE;
-        AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
+        AppleMcaSetRenderDemandLocked(ctx->Adapter, ctx->IsHeadphone, FALSE);
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
     return status;
@@ -426,7 +441,7 @@ static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Running = FALSE;
-    AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
+    AppleMcaSetRenderDemandLocked(ctx->Adapter, ctx->IsHeadphone, FALSE);
     if (!ctx->PacketMode && ctx->PacketSize != 0u) {
         for (index = 0; index < ctx->PacketCount && index < NTASI_MCA_MAX_RT_PACKETS;
              index++) {
@@ -438,7 +453,11 @@ static NTSTATUS AppleMcaEvtRenderStreamPause(ACXSTREAM Stream)
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
-    AppleMcaRenderStop(ctx->Adapter);
+    if (ctx->IsHeadphone) {
+        AppleMcaHeadphoneStop(ctx->Adapter);
+    } else {
+        AppleMcaRenderStop(ctx->Adapter);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -447,12 +466,16 @@ static NTSTATUS AppleMcaEvtRenderStreamGetHwLatency(ACXSTREAM Stream, ULONG *Fif
 {
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx = AppleMcaGetRenderStreamContext(Stream);
 
-    /* Only the shorter headphone queue reports its full polling delay.
-     * Reporting the full speaker ring depth causes AUDCLNT_E_BUFFER_SIZE_ERROR. */
+    /*
+     * ADMAC's per-channel FIFO threshold in bytes.  Speakers report Delay = 0
+     * because reporting the full speaker ring depth causes
+     * AUDCLNT_E_BUFFER_SIZE_ERROR (0x88890016).  The shorter headphone queue
+     * reports its polling + DMA queue latency.
+     */
     *FifoSize = 0x18u * (NTASI_MCA_RENDER_ENDPOINT_CONTAINER / 8u);
     *Delay = 0u;
-    if (ctx != NULL && ctx->Adapter != NULL && ctx->Adapter->J316s) {
-        *Delay = (NTASI_MCA_HEADPHONE_TIMER_MS +
+    if (ctx != NULL && ctx->IsHeadphone) {
+        *Delay = (NTASI_MCA_CAPTURE_TIMER_MS +
                   (NTASI_MCA_HEADPHONE_PERIOD_FRAMES * NTASI_MCA_DMA_MAX_QUEUED * 1000u) /
                       NTASI_MCA_RENDER_ENDPOINT_RATE) * 10000u;
     }
@@ -587,8 +610,10 @@ static NTSTATUS AppleMcaEvtRenderStreamAllocateRtPackets(ACXSTREAM Stream,
     ctx->EosPacket = 0;
     ctx->EosLength = 0;
     ctx->LastPacketQpc = 0;
-    ctx->Adapter->HeadphonePktCount = PacketCount;
-    ctx->Adapter->HeadphonePktSize = PacketSize;
+    if (ctx->IsHeadphone) {
+        ctx->Adapter->HeadphonePktCount = PacketCount;
+        ctx->Adapter->HeadphonePktSize = PacketSize;
+    }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
 
     *Packets = packets;
@@ -667,20 +692,23 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
 
-    switch (ntasi_mca_render_packet_verdict(ctx->CurrentPacket, ctx->PacketCount,
-                                            ctx->EosSeen != FALSE, Packet,
-                                            Flags, ctx->PacketSize == 0u ||
-                                            ctx->ReadOffset % ctx->PacketSize != 0u)) {
+    switch (ntasi_mca_render_packet_verdict(
+        ctx->CurrentPacket, ctx->PacketCount, ctx->EosSeen != FALSE, Packet, Flags,
+        ctx->PacketSize == 0u || (ctx->ReadOffset % ctx->PacketSize) != 0u)) {
     case NTASI_MCA_RENDER_PACKET_OK:
         /* A later release can skip a slot but cannot rewind the window. */
         if ((ctx->ReadyMask & (1ULL << (ULONG)(Packet - ctx->CurrentPacket))) != 0ULL) {
-            ctx->Adapter->HeadphoneSetPktLate++;
+            if (ctx->IsHeadphone) {
+                ctx->Adapter->HeadphoneSetPktLate++;
+            }
             status = STATUS_DATA_LATE_ERROR;
             break;
         }
         ctx->ReadyMask |= 1ULL << (ULONG)(Packet - ctx->CurrentPacket);
         ctx->PacketMode = TRUE;
-        ctx->Adapter->HeadphoneSetPktOk++;
+        if (ctx->IsHeadphone) {
+            ctx->Adapter->HeadphoneSetPktOk++;
+        }
 
         if ((Flags & (ULONG)KSSTREAM_HEADER_OPTIONSF_ENDOFSTREAM) != 0u) {
             ctx->EosSeen = TRUE;
@@ -692,19 +720,27 @@ static NTSTATUS AppleMcaEvtRenderStreamSetRenderPacket(ACXSTREAM Stream, ULONG P
         break;
 
     case NTASI_MCA_RENDER_PACKET_LATE:
-        ctx->Adapter->HeadphoneSetPktLate++;
+        if (ctx->IsHeadphone) {
+            ctx->Adapter->HeadphoneSetPktLate++;
+        }
         status = STATUS_DATA_LATE_ERROR;
         break;
     case NTASI_MCA_RENDER_PACKET_OVERRUN:
-        ctx->Adapter->HeadphoneSetPktOverrun++;
+        if (ctx->IsHeadphone) {
+            ctx->Adapter->HeadphoneSetPktOverrun++;
+        }
         status = STATUS_DATA_OVERRUN;
         break;
     case NTASI_MCA_RENDER_PACKET_AFTER_EOS:
-        ctx->Adapter->HeadphoneSetPktOther++;
+        if (ctx->IsHeadphone) {
+            ctx->Adapter->HeadphoneSetPktOther++;
+        }
         status = STATUS_INVALID_DEVICE_STATE;
         break;
     default:
-        ctx->Adapter->HeadphoneSetPktOther++;
+        if (ctx->IsHeadphone) {
+            ctx->Adapter->HeadphoneSetPktOther++;
+        }
         status = STATUS_INVALID_PARAMETER;
         break;
     }
@@ -752,31 +788,42 @@ static VOID AppleMcaEvtRenderStreamCleanup(WDFOBJECT Object)
 {
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx =
         AppleMcaGetRenderStreamContext((ACXSTREAM)Object);
+    PVOID *slot;
     KIRQL irql;
 
     if (ctx == NULL || ctx->Adapter == NULL)
         return;
 
     /* Capture entry IRQL before taking CaptureLock (which raises to DISPATCH_LEVEL)
-     * so PASSIVE_LEVEL cleanup runs AppleMcaRenderStop() in its documented order
-     * (mute amplifiers before stopping the bit clock). */
+     * so PASSIVE_LEVEL cleanup runs the stop path in its documented order.
+     * Keep stream ownership across stop so cleanup of an old stream can never
+     * stop a newly opened replacement stream. */
     irql = KeGetCurrentIrql();
+    slot = ctx->IsHeadphone ? &ctx->Adapter->AcxHeadphoneStreamContext
+                            : &ctx->Adapter->AcxRenderStreamContext;
 
     WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
     ctx->Running = FALSE;
-    /* Keep ownership through stop. A newly opened stream must never
-     * have its DMA stopped by cleanup of the preceding stream. */
-    if (ctx->Adapter->AcxRenderStreamContext == ctx) {
-        AppleMcaSetRenderDemandLocked(ctx->Adapter, FALSE);
+    if (*slot == ctx) {
+        AppleMcaSetRenderDemandLocked(ctx->Adapter, ctx->IsHeadphone, FALSE);
         if (irql == PASSIVE_LEVEL) {
             WdfSpinLockRelease(ctx->Adapter->CaptureLock);
-            AppleMcaRenderStop(ctx->Adapter);
+            if (ctx->IsHeadphone) {
+                AppleMcaHeadphoneStop(ctx->Adapter);
+            } else {
+                AppleMcaRenderStop(ctx->Adapter);
+            }
             WdfSpinLockAcquire(ctx->Adapter->CaptureLock);
-            if (ctx->Adapter->AcxRenderStreamContext == ctx)
-                ctx->Adapter->AcxRenderStreamContext = NULL;
+            if (*slot == ctx) {
+                *slot = NULL;
+            }
         } else {
-            ctx->Adapter->AcxRenderStreamContext = NULL;
-            AppleMcaDmaStopRender(ctx->Adapter);
+            *slot = NULL;
+            if (ctx->IsHeadphone) {
+                AppleMcaDmaStopRenderStream(ctx->Adapter, &ctx->Adapter->HeadphoneRender);
+            } else {
+                AppleMcaDmaStopRender(ctx->Adapter);
+            }
         }
     }
     WdfSpinLockRelease(ctx->Adapter->CaptureLock);
@@ -796,6 +843,8 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
     WDF_OBJECT_ATTRIBUTES attributes;
     PNTASI_MCA_RENDER_STREAM_CONTEXT ctx;
     ACXSTREAM stream = NULL;
+    BOOLEAN isHeadphone;
+    PVOID *slot;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(SignalProcessingMode);
@@ -806,13 +855,15 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
     if (AcxPinGetId(Pin) != NTASI_MCA_RPIN_HOST_RENDER)
         return STATUS_NOT_SUPPORTED;
 
+    isHeadphone = (BOOLEAN)(Circuit == adapter->AcxHeadphoneCircuit);
+
     /*
      * Refuse the stream outright when output is not permitted, rather than
      * accepting it and producing silence.  An application that gets
      * STATUS_ACCESS_DENIED at open has something to report; one that gets a
      * stream which plays nothing has a mystery.
      */
-    if (adapter->J316s ? !AppleMcaHeadphoneRouteSafe(adapter) : !adapter->RenderPermitted)
+    if (isHeadphone ? !AppleMcaHeadphoneRouteSafe(adapter) : !adapter->RenderPermitted)
         return STATUS_ACCESS_DENIED;
 
     /* One rate, one channel count, one container.  Substituting would change
@@ -866,21 +917,21 @@ static NTSTATUS AppleMcaEvtRenderCircuitCreateStream(WDFDEVICE Device,
     ctx->Adapter = adapter;
     ctx->Stream = stream;
     ctx->SampleRate = NTASI_MCA_RENDER_ENDPOINT_RATE;
+    ctx->IsHeadphone = isHeadphone;
 
     /*
-     * One stream at a time.  The adapter holds a single render context pointer
-     * and the refill follows it every tick, so a second stream would not merely
-     * be unsupported -- it would silently redirect the refill to a different
-     * client's packets while the first stream's DMA kept running.  ACX does
-     * not enforce this for us, and the pin's own instance limits are advisory.
+     * One stream at a time per render circuit (speakers and headphones are
+     * independent hardware rings on cluster 0 and cluster 2).
      */
+    slot = isHeadphone ? &adapter->AcxHeadphoneStreamContext
+                       : &adapter->AcxRenderStreamContext;
     WdfSpinLockAcquire(adapter->CaptureLock);
-    if (adapter->AcxRenderStreamContext != NULL) {
+    if (*slot != NULL) {
         WdfSpinLockRelease(adapter->CaptureLock);
         ctx->Adapter = NULL;
         return STATUS_DEVICE_BUSY;
     }
-    adapter->AcxRenderStreamContext = ctx;
+    *slot = ctx;
     WdfSpinLockRelease(adapter->CaptureLock);
     return STATUS_SUCCESS;
 }
@@ -898,25 +949,20 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     ACXCIRCUIT circuit = NULL;
     NTSTATUS status;
     DECLARE_CONST_UNICODE_STRING(circuitName, L"Apple Internal Speakers");
-    DECLARE_CONST_UNICODE_STRING(jackName, L"Apple Headphones");
 
     /*
-     * Only publish the endpoint when a human has already said the machine may
-     * be audible.  Without the opt-ins the speakers would become the default
-     * playback device and everything on the machine would silently play into
-     * a supervisor that refuses to let it out -- which looks exactly like
-     * broken audio and is worse than having no speaker endpoint at all.
+     * Only publish the speaker endpoint when a human has already said the
+     * machine may be audible.  On J316s the internal speakers stay permanently
+     * in hardware shutdown and audio output is published exclusively via
+     * AppleMcaAcxCreateHeadphoneCircuit().
      */
-    if (!Adapter->J316s) {
-        if (!Adapter->RenderPermitted) {
-            return STATUS_SUCCESS;
-        }
-        if (!Adapter->Telemetry.AmpsInitialised)
-            return STATUS_DEVICE_NOT_READY;
-    } else if (!AppleMcaHeadphoneRouteSafe(Adapter)) {
-        return STATUS_DEVICE_NOT_READY;
+    if (Adapter->J316s) {
+        return STATUS_SUCCESS;
     }
-    if (!Adapter->DartInstalled) {
+    if (!Adapter->RenderPermitted) {
+        return STATUS_SUCCESS;
+    }
+    if (!Adapter->Telemetry.AmpsInitialised || !Adapter->DartInstalled) {
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -924,9 +970,8 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     if (circuitInit == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    AcxCircuitInitSetComponentId(circuitInit, Adapter->J316s ?
-        &GUID_APPLE_MCA_HEADPHONE_COMPONENT : &GUID_APPLE_MCA_SPEAKER_COMPONENT);
-    status = AcxCircuitInitAssignName(circuitInit, Adapter->J316s ? &jackName : &circuitName);
+    AcxCircuitInitSetComponentId(circuitInit, &GUID_APPLE_MCA_SPEAKER_COMPONENT);
+    status = AcxCircuitInitAssignName(circuitInit, &circuitName);
     if (!NT_SUCCESS(status))
         goto fail;
 
@@ -968,17 +1013,12 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
     ACX_PIN_CONFIG_INIT_ID(&pinConfig, NTASI_MCA_RPIN_BRIDGE);
     pinConfig.Type = AcxPinTypeSource;
     pinConfig.Communication = AcxPinCommunicationNone;
-    pinConfig.Category = Adapter->J316s ? &KSNODETYPE_HEADPHONES : &KSNODETYPE_SPEAKER;
+    pinConfig.Category = &KSNODETYPE_SPEAKER;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = circuit;
     status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[1]);
     if (!NT_SUCCESS(status))
         return status;
-    if (Adapter->J316s) {
-        status = AppleMcaAcxCreateJack(Adapter, pins[1], TRUE, &Adapter->AcxHeadphoneJack);
-        if (!NT_SUCCESS(status))
-            return status;
-    }
 
     status = AcxCircuitAddPins(circuit, pins, NTASI_MCA_RPIN_COUNT);
     if (!NT_SUCCESS(status))
@@ -990,6 +1030,100 @@ NTSTATUS AppleMcaAcxCreateRenderCircuit(PNTASI_MCA_ADAPTER Adapter)
 
     Adapter->AcxRenderCircuit = circuit;
     Adapter->Telemetry.RenderCircuitCreated = TRUE;
+    return STATUS_SUCCESS;
+
+fail:
+    if (circuitInit != NULL)
+        AcxCircuitInitFree(circuitInit);
+    return status;
+}
+
+NTSTATUS AppleMcaAcxCreateHeadphoneCircuit(PNTASI_MCA_ADAPTER Adapter)
+{
+    WDFDEVICE device = Adapter->Device;
+    PACXCIRCUIT_INIT circuitInit = NULL;
+    ACX_PIN_CONFIG pinConfig;
+    ACXDATAFORMATLIST formatList = NULL;
+    ACXPIN pins[NTASI_MCA_RPIN_COUNT];
+    WDF_OBJECT_ATTRIBUTES attributes;
+    ACXCIRCUIT circuit = NULL;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(circuitName, L"Apple Headphones");
+
+    if (!AppleMcaHeadphoneRouteSafe(Adapter)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    circuitInit = AcxCircuitInitAllocate(device);
+    if (circuitInit == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    AcxCircuitInitSetComponentId(circuitInit, &GUID_APPLE_MCA_HEADPHONE_COMPONENT);
+    status = AcxCircuitInitAssignName(circuitInit, &circuitName);
+    if (!NT_SUCCESS(status))
+        goto fail;
+
+    AcxCircuitInitSetCircuitType(circuitInit, AcxCircuitTypeRender);
+
+    status = AcxCircuitInitAssignAcxCreateStreamCallback(
+        circuitInit, AppleMcaEvtRenderCircuitCreateStream);
+    if (!NT_SUCCESS(status))
+        goto fail;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = AcxCircuitCreate(device, &attributes, &circuitInit, &circuit);
+    if (!NT_SUCCESS(status))
+        goto fail;
+    circuitInit = NULL;
+
+    status = AppleMcaCreateRenderFormatList(device, &formatList);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Pin 0: host-facing render pin. */
+    ACX_PIN_CONFIG_INIT_ID(&pinConfig, NTASI_MCA_RPIN_HOST_RENDER);
+    pinConfig.Type = AcxPinTypeSink;
+    pinConfig.Communication = AcxPinCommunicationSink;
+    pinConfig.Category = &KSCATEGORY_AUDIO;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = circuit;
+    status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[0]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AcxPinAssignModeDataFormatList(pins[0], &AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
+                                            formatList);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* Pin 1: bridge to the physical 3.5 mm headphone jack with dynamic presence. */
+    ACX_PIN_CONFIG_INIT_ID(&pinConfig, NTASI_MCA_RPIN_BRIDGE);
+    pinConfig.Type = AcxPinTypeSource;
+    pinConfig.Communication = AcxPinCommunicationNone;
+    pinConfig.Category = &KSNODETYPE_HEADPHONES;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = circuit;
+    status = AcxPinCreate(circuit, &attributes, &pinConfig, &pins[1]);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleMcaAcxCreateJack(Adapter, pins[1], TRUE, &Adapter->AcxHeadphoneJack);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AcxCircuitAddPins(circuit, pins, NTASI_MCA_RPIN_COUNT);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AcxDeviceAddCircuit(device, circuit);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    Adapter->AcxHeadphoneCircuit = circuit;
+    if (Adapter->J316s) {
+        Adapter->Telemetry.RenderCircuitCreated = TRUE;
+    }
     return STATUS_SUCCESS;
 
 fail:

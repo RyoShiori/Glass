@@ -215,11 +215,11 @@ struct ntasi_mca_render_desc {
 };
 
 extern const struct ntasi_mca_render_desc ntasi_mca_j414s_render;
-extern const struct ntasi_mca_render_desc ntasi_mca_j316s_headphone_render;
+extern const struct ntasi_mca_render_desc ntasi_mca_headphone_render;
 
-/* Only the immutable J316s jack descriptor may consume this token. */
-int ntasi_mca_render_authorise_headphones(bool amp_shutdown_confirmed,
-                                           struct ntasi_mca_render_auth *out);
+/* Only the immutable cluster-2 headphone descriptor may consume this token. */
+int ntasi_mca_render_authorise_headphones(bool route_ready,
+                                          struct ntasi_mca_render_auth *out);
 
 /* The TX SERDES unit offset within the cluster. */
 uint32_t ntasi_mca_render_serdes_offset(const struct ntasi_mca_render_desc *d);
@@ -436,10 +436,8 @@ enum ntasi_mca_render_packet_verdict {
 
 /*
  * `current_packet` is the packet being rendered now; `packet_count` is how
- * many packets the WaveRT buffer holds.
- *
- * Equality is valid until the first byte transfers. The sequence number
- * alone cannot distinguish pre-roll, a refill boundary and a late write.
+ * many packets the WaveRT buffer holds. Equality is valid until the first
+ * byte of the packet has been transferred (`current_started`).
  */
 int ntasi_mca_render_packet_verdict(uint32_t current_packet,
                                     uint32_t packet_count,
