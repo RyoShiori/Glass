@@ -77,6 +77,17 @@ AppleUsb4DisplayStateCallback(
 #define T6031_CIO_INIT_REQ(p)       (1u << (p))
 #define T6031_CIO_INIT_BUSY(p)      (1u << (16u + (p)))
 
+#define T6050_CIO_RESET_CTRL        0x60u
+#define T6050_CIO_RESET_TIMEOUT_US  192000u
+
+/* T6050 PMGR offsets relative to PmgrCioBase (0x280600248) and PmgrCioSubBase (0x280600338) */
+static const ULONG kT6050PmgrCioAussBaseOff = 0x00u; /* AUSS */
+static const ULONG kT6050PmgrCioOff[4]      = { 0x38u, 0x48u, 0xA0u, 0xB0u }; /* ATC0..3_CIO */
+static const ULONG kT6050PmgrPcieOff[4]     = { 0x40u, 0x50u, 0xA8u, 0xB8u }; /* ATC0..3_PCIE */
+static const ULONG kT6050PmgrCioPcieOff[4]  = { 0x00u, 0x18u, 0xC0u, 0xD8u }; /* ATC0..3_CIO_PCIE */
+static const ULONG kT6050PmgrCioUsbOff[4]   = { 0x08u, 0x20u, 0xC8u, 0xE0u }; /* ATC0..3_CIO_USB */
+static const ULONG kT6050PmgrCioAussOff[4]  = { 0x10u, 0x28u, 0xD0u, 0xE8u }; /* ATC0..3_CIO_AUSS */
+
 /* ACIO RC & MxWrap CPU wrapper */
 #define ACIO_M3_CTRL                0x0Cu
 #define ACIO_M3_CTRL_START          (1u << 1)
@@ -192,13 +203,41 @@ static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT8152 = {
     .HasAcioV1Layout     = FALSE,
 };
 
+static const APPLE_USB4_SOC_PROFILE kUsb4ProfileT6050 = {
+    .ChipId              = 0x6050u,
+    .Name                = "T6050 (Apple M5 Pro)",
+    .PmgrPortStride      = 0x10u,
+    .PmgrCioSubOff       = 0x08u,
+    .PmgrPcieSubOff      = 0x00u,
+    .PmgrCioUsbSubOff    = 0x08u,
+    .PmgrPortSlot        = { 0u, 1u, 2u, 3u },
+    .CioResetReg         = T6050_CIO_RESET_CTRL,
+    .CioReqStride        = 2u,
+    .CioBusyBaseBit      = 1u,
+    .CioBusyStride       = 2u,
+    .CioPreBusyMask      = 0u,
+    .HasAopGpioInCrs     = TRUE,
+    .FallbackAopGpioPa   = 0x0000000290824000ULL,
+    .FallbackAopGpioSize = 0x4000u,
+    .LstxPins            = { 0x4Du, 0x4Fu, 0x51u, 0x53u },
+    .LstxBeforeRtkit     = FALSE,
+    .HoldLstxOnStop      = TRUE,
+    .StrictFwReadyCheck  = TRUE,
+    .HasAcioV1Layout     = FALSE,
+    .IsT6050Pmgr         = TRUE,
+    .CioResetTwoPhase    = TRUE,
+    .CpuRunStore         = TRUE,
+    .HoldLstxFromProbe   = TRUE,
+};
+
 static const APPLE_USB4_SOC_PROFILE *
 AppleUsb4SelectProfile(uint32_t ChipId, const AURA_USBC_ADT_HW_DESC *HwDesc)
 {
     switch (ChipId) {
     case 0x8142u:
-    case 0x6050u:
         return &kUsb4ProfileT8142;
+    case 0x6050u:
+        return &kUsb4ProfileT6050;
     case 0x6030u:
         return &kUsb4ProfileT6030;
     case 0x8152u:
@@ -805,6 +844,29 @@ static BOOLEAN PmgrSetState(volatile uint8_t *Base, ULONG Off, uint32_t Target)
 static NTSTATUS AcioPowerUp(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
+    if (prof->IsT6050Pmgr) {
+        uint32_t p = (Port->PortIndex < 4u) ? Port->PortIndex : 0u;
+        /* Order: AUSS -> ATC{p}_CIO -> ATC{p}_CIO_PCIE -> ATC{p}_CIO_USB -> ATC{p}_CIO_AUSS -> ATC{p}_PCIE */
+        if (!PmgrSetState(Ctx->PmgrCioBase, kT6050PmgrCioAussBaseOff, PMGR_PS_ACTIVE)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        if (!PmgrSetState(Ctx->PmgrCioBase, kT6050PmgrCioOff[p], PMGR_PS_ACTIVE)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        if (!PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioPcieOff[p], PMGR_PS_ACTIVE)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        if (!PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioUsbOff[p], PMGR_PS_ACTIVE)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        if (!PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioAussOff[p], PMGR_PS_ACTIVE)) {
+            return STATUS_IO_TIMEOUT;
+        }
+        (void)PmgrSetState(Ctx->PmgrCioBase, kT6050PmgrPcieOff[p], PMGR_PS_ACTIVE);
+        Port->Powered = TRUE;
+        return STATUS_SUCCESS;
+    }
+
     uint32_t slot    = (Port->PortIndex < APPLE_USB4_MAX_PORTS) ? prof->PmgrPortSlot[Port->PortIndex] : Port->PortIndex;
     ULONG stride     = (prof->PmgrPortStride != 0u) ? prof->PmgrPortStride : 0x10u;
     ULONG cioOff     = slot * stride + prof->PmgrCioSubOff;  /* ATC{p}_CIO */
@@ -832,6 +894,19 @@ static void AcioPowerDown(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE
         return;
     }
     const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
+    if (prof->IsT6050Pmgr) {
+        uint32_t p = (Port->PortIndex < 4u) ? Port->PortIndex : 0u;
+        (void)PmgrSetState(Ctx->PmgrCioBase, kT6050PmgrPcieOff[p], PMGR_PS_OFF);
+        (void)PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioAussOff[p], PMGR_PS_OFF);
+        (void)PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioUsbOff[p], PMGR_PS_OFF);
+        (void)PmgrSetState(Ctx->PmgrCioSubBase, kT6050PmgrCioPcieOff[p], PMGR_PS_OFF);
+        (void)PmgrSetState(Ctx->PmgrCioBase, kT6050PmgrCioOff[p], PMGR_PS_OFF);
+        Port->CioResetDone = FALSE;
+        Port->CpuRunning = FALSE;
+        Port->Powered = FALSE;
+        return;
+    }
+
     uint32_t slot    = (Port->PortIndex < APPLE_USB4_MAX_PORTS) ? prof->PmgrPortSlot[Port->PortIndex] : Port->PortIndex;
     ULONG stride     = (prof->PmgrPortStride != 0u) ? prof->PmgrPortStride : 0x10u;
     ULONG cioOff     = slot * stride + prof->PmgrCioSubOff;
@@ -857,6 +932,29 @@ static NTSTATUS AcioCioResetDeassert(PAPPLE_USB4_DEVICE_CONTEXT Ctx, uint32_t Po
     const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
     uint32_t reqBit  = 1u << (prof->CioReqStride * PortIndex);
     uint32_t busyBit = 1u << (prof->CioBusyBaseBit + prof->CioBusyStride * PortIndex);
+
+    if (prof->CioResetTwoPhase) {
+        /* Two-phase T6050 CIO reset (192 ms): poll idle, write req, wait done asserted, then req|done clear. */
+        uint32_t bothMask = reqBit | busyBit;
+        if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, bothMask, 0u, T6050_CIO_RESET_TIMEOUT_US)) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6050 CIO reset busy before request (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
+            return STATUS_IO_TIMEOUT;
+        }
+        RegWrite32(Ctx->CioResetBase, prof->CioResetReg, reqBit);
+        if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, busyBit, busyBit, T6050_CIO_RESET_TIMEOUT_US)) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6050 CIO reset done-assert timeout (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
+            return STATUS_IO_TIMEOUT;
+        }
+        if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, bothMask, 0u, T6050_CIO_RESET_TIMEOUT_US)) {
+            USB4_LOG(DPFLTR_ERROR_LEVEL, "port%u: T6050 CIO reset clear timeout (0x%08x)\n",
+                     PortIndex, RegRead32(Ctx->CioResetBase, prof->CioResetReg));
+            return STATUS_IO_TIMEOUT;
+        }
+        return STATUS_SUCCESS;
+    }
+
     uint32_t preMask = (prof->CioPreBusyMask != 0u) ? prof->CioPreBusyMask : busyBit;
 
     if (!PollReg32(Ctx->CioResetBase, prof->CioResetReg, preMask, 0, 100000)) {
@@ -3368,7 +3466,13 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     BOOLEAN lstxHigh = (Port->Powered && Port->CioResetDone && Port->Rc != NULL &&
                         (RegRead32(Port->Rc, ACIO_M3_CTRL) & ACIO_LSTX_CTRL_LEVEL) != 0);
     AcioRtkitShutdown(Port);
-    if (Ctx->Profile->HoldLstxOnStop && Port->Powered && Port->CioResetDone) {
+    if (Ctx->Profile->CpuRunStore && Port->CpuRunning && Port->Powered &&
+        Port->CioResetDone && Port->Cpu != NULL) {
+        RegWrite32(Port->Cpu, APPLE_MXWRAP_CPU_CTRL, 0u);
+        Port->CpuRunning = FALSE;
+    }
+    if (Ctx->Profile->HoldLstxOnStop &&
+        ((Port->Powered && Port->CioResetDone) || Ctx->Profile->HoldLstxFromProbe)) {
         AcioLstxSetMux(Ctx, Port->PortIndex, FALSE, lstxHigh, NULL, NULL);
     }
     AcioPowerDown(Ctx, Port);
@@ -3445,13 +3549,20 @@ static NTSTATUS AcioStartPort(
     }
     Port->CioResetDone = TRUE;
 
+    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
+    if (prof->CpuRunStore && Port->Cpu != NULL) {
+        /* Plain store of RUN after two-phase CIO reset completes (no RMW). */
+        RegWrite32(Port->Cpu, APPLE_MXWRAP_CPU_CTRL, APPLE_MXWRAP_CPU_CTRL_RUN);
+        Port->CpuRunning = TRUE;
+    }
+
     /* 3. Record M3_CTRL before RTKit boot:
      *    - T6031 (t6031-dieX.dtsi -> apple,t8103-usb4-acio): CIO reset already starts
      *      the M3 coprocessor with MxWrap CPU_CTRL=0 (do NOT write MxWrap RUN!); preserve
      *      existing M3_CTRL bits while ensuring LSTX_CTRL_ENABLE (BIT 1) and route the
      *      AOP GPIO LSTX pin to peripheral function 1.
-     *    - T8142 (type7): CIO reset starts the CPU; LSTX handoff happens right after RTKit boot. */
-    const APPLE_USB4_SOC_PROFILE *prof = Ctx->Profile;
+     *    - T8142 (type7): CIO reset starts the CPU; LSTX handoff happens right after RTKit boot.
+     *    - T6050 (type7 + CpuRunStore): plain store to MxWrap RUN above; LSTX after RTKit boot. */
     uint32_t m3CtrlBefore = RegRead32(Port->Rc, ACIO_M3_CTRL);
     uint32_t m3CtrlAfter = m3CtrlBefore;
     uint32_t gpioBefore = 0, gpioAfter = 0;
@@ -4402,8 +4513,13 @@ NTSTATUS AppleUsb4EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
 static BOOLEAN Usb4PortLostPowerLocked(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE Port)
 {
     if (Ctx->PmgrCioBase != NULL && Ctx->Profile != NULL && Port->PortIndex < APPLE_USB4_MAX_PORTS) {
-        uint32_t slot = Ctx->Profile->PmgrPortSlot[Port->PortIndex];
-        ULONG off = slot * Ctx->Profile->PmgrPortStride + Ctx->Profile->PmgrCioSubOff;
+        ULONG off;
+        if (Ctx->Profile->IsT6050Pmgr) {
+            off = kT6050PmgrCioOff[Port->PortIndex];
+        } else {
+            uint32_t slot = Ctx->Profile->PmgrPortSlot[Port->PortIndex];
+            off = slot * Ctx->Profile->PmgrPortStride + Ctx->Profile->PmgrCioSubOff;
+        }
         if (off + sizeof(uint32_t) <= Ctx->PmgrCioLen) {
             uint32_t ps = RegRead32(Ctx->PmgrCioBase, off);
             if ((ps & PMGR_PS_ACTUAL_MASK) != (PMGR_PS_ACTIVE << PMGR_PS_ACTUAL_SHIFT))
@@ -4436,11 +4552,23 @@ NTSTATUS AppleUsb4EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
                  * state without touching unclocked DART/NHI/RC/Mbox MMIO. */
                 port->Powered = FALSE;
                 port->CioResetDone = FALSE;
+                port->CpuRunning = FALSE;
                 port->NhiActive = FALSE;
                 port->RtkitActive = FALSE;
                 port->DartActive = FALSE;
                 port->DartApciecState.Active = FALSE;
                 AcioStopPort(ctx, port);
+            }
+        }
+        WdfWaitLockRelease(ctx->Lock);
+    }
+
+    if (ctx->Profile != NULL && ctx->Profile->HoldLstxFromProbe) {
+        WdfWaitLockAcquire(ctx->Lock, NULL);
+        for (uint32_t p = 0; p < APPLE_USB4_MAX_PORTS; p++) {
+            PAPPLE_USB4_PORT_STATE port = &ctx->Ports[p];
+            if (port->Present && port->State == APPLE_USB4_STATE_OFF) {
+                AcioLstxSetMux(ctx, p, FALSE, FALSE, NULL, NULL);
             }
         }
         WdfWaitLockRelease(ctx->Lock);
