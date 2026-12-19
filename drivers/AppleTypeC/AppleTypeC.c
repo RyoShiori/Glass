@@ -355,7 +355,10 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6050 = {
     .ParkPipeUnlocked    = FALSE,
     .WakeAndRcalAllModes = TRUE,
     .HasLioaAperture     = TRUE,
-    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
+    /* J714s eUSB2 repeater host mode (live ADT tunable_USB2PHY_HOST=0x7003): force VBUSDET
+     * (0x03) only and keep USB2 PHY running/out of suspend across plug transitions. */
+    .Usb2HostVbusForce   = 0x03u,
+    .PowerOffUsb2WhenIdle = FALSE,
     .IsT6050ComboPhy     = TRUE,
     .SupportsDpAltMode   = FALSE,
     .DpXbarKind          = AppleTypeCDpXbarNone,
@@ -2051,6 +2054,17 @@ static uint32_t T6050RunSteps(PAPPLE_TYPEC_PORT_STATE Port,
     return 0u;
 }
 
+static void T6050Usb2PortReset(PAPPLE_TYPEC_PORT_STATE Port)
+{
+    if (Port->Usb2Phy == NULL) {
+        return;
+    }
+    /* apple_t6050_usb2_reset.h: bank0+4 bit1 assert, wait 5 ms, release. */
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    DelayUs(5000u);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+}
+
 static NTSTATUS AtcPhyConfigureModeT6050(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
@@ -2061,13 +2075,15 @@ static NTSTATUS AtcPhyConfigureModeT6050(
     T6050_IO_CTX ioCtx;
     struct apple_t6050_usb_io ioOps;
     struct apple_t6050_usb_platform plat;
+    uint32_t prevMode = Port->ActivePhyMode;
     T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
 
     T6050EnsurePortDomains(Ctx, Port);
 
     if (Mode == APPLE_TYPEC_MODE_OFF) {
         T6050ComboStop(Ctx, Port);
-        if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL && Port->T6050Usb2Active) {
+        if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL &&
+            Port->T6050Usb2Active && Ctx->Profile->PowerOffUsb2WhenIdle) {
             (void)apple_t6050_usb2_stop(&plat);
             Port->T6050Usb2Active = FALSE;
         }
@@ -2080,9 +2096,30 @@ static NTSTATUS AtcPhyConfigureModeT6050(
         return STATUS_SUCCESS;
     }
 
-    if (!Port->ProxyUsb4Only) {
-        AtcPhyEnsureUsb2HostOn(Ctx, Port);
-        Port->T6050Usb2Active = TRUE;
+    if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL) {
+        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+        uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
+        uint32_t wantSig = USB2PHY_SIG_HOST | vbusForce;
+        if (!Port->T6050Usb2Active ||
+            usbctl != USB2PHY_USBCTL_RUN ||
+            (sig & (USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS)) != wantSig) {
+            RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS & ~vbusForce);
+            uint32_t usb2Err = T6050RunSteps(Port, &plat, apple_t6050_usb2_host,
+                                             (unsigned int)ARRAYSIZE(apple_t6050_usb2_host),
+                                             "usb2-host");
+            if (usb2Err != 0u) {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                          "port%u (t6050): usb2-host returned 0x%08x\n",
+                          Port->PortIndex, usb2Err);
+            }
+            RegMask32(Port->Usb2Phy, USB2PHY_SIG,
+                      USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS, wantSig);
+            Port->T6050Usb2Active = TRUE;
+        }
+        if (prevMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
+            T6050Usb2PortReset(Port);
+        }
     }
 
     if (Mode == APPLE_TYPEC_MODE_USB2) {
@@ -2116,6 +2153,8 @@ static NTSTATUS AtcPhyConfigureModeT6050(
         T6050FwDrainMailbox(Port);
         Port->T6050Usb3Prepared = TRUE;
         if (!Port->ProxyUsb4Only && Port->Pipe != NULL) {
+            (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_DWC3_PIPEHANDLER,
+                                      (uint16_t)Port->PortIndex, Port->Pipe, Port->PipeLen);
             NTSTATUS st = PipeSwitchToUsb3Host(Ctx, Port);
             if (!NT_SUCCESS(st)) {
                 TYPEC_LOG(DPFLTR_WARNING_LEVEL,
