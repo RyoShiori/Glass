@@ -1696,18 +1696,15 @@ static NTSTATUS TypecCallSmcDp2HdmiPower(UCHAR Action, BOOLEAN *OutHdmi5vWasOn) 
 }
 
 static void EnsureFixedHdmiPmgrOn(PAPPLE_TYPEC_PORT_STATE Port) {
-    for (uint32_t i = 0u; i < Port->HdmiPmgrCount && i < ARRAYSIZE(Port->HdmiPmgrPas); i++) {
-        uint64_t psPa = Port->HdmiPmgrPas[i];
-        if (psPa == 0ULL) {
+    for (uint32_t i = 0u; i < Port->HdmiPmgrCount && i < ARRAYSIZE(Port->HdmiPmgrEntryPage); i++) {
+        uint8_t pageIdx = Port->HdmiPmgrEntryPage[i];
+        uint32_t off    = Port->HdmiPmgrEntryOff[i];
+        volatile uint8_t *base;
+        if (pageIdx >= Port->HdmiPmgrPageCount || pageIdx >= ARRAYSIZE(Port->HdmiPmgrPages)) {
             continue;
         }
-        uint64_t pagePa = psPa & ~0xFFFULL;
-        uint32_t off    = (uint32_t)(psPa & 0xFFFULL);
-        PHYSICAL_ADDRESS pa;
-        pa.QuadPart = (LONGLONG)pagePa;
-        volatile uint8_t *base = (volatile uint8_t *)MmMapIoSpaceEx(
-            pa, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-        if (base == NULL) {
+        base = Port->HdmiPmgrPages[pageIdx];
+        if (base == NULL || off + 4u > 0x1000u) {
             continue;
         }
         uint32_t val = RegRead32(base, off);
@@ -1715,7 +1712,36 @@ static void EnsureFixedHdmiPmgrOn(PAPPLE_TYPEC_PORT_STATE Port) {
             RegWrite32(base, off, (val & ~0xFu) | 0xFu);
             (void)PollReg32(base, off, 0xF0u, 0xF0u, 5000);
         }
-        MmUnmapIoSpace((PVOID)base, 0x1000u);
+    }
+}
+
+static void UnmapFixedHdmiPmgrPages(PAPPLE_TYPEC_PORT_STATE Port) {
+    for (uint32_t i = 0u; i < Port->HdmiPmgrPageCount && i < ARRAYSIZE(Port->HdmiPmgrPages); i++) {
+        if (Port->HdmiPmgrPages[i] != NULL) {
+            MmUnmapIoSpace((PVOID)Port->HdmiPmgrPages[i], 0x1000u);
+            Port->HdmiPmgrPages[i] = NULL;
+        }
+        Port->HdmiPmgrPagePas[i] = 0ULL;
+    }
+    Port->HdmiPmgrPageCount = 0u;
+    Port->HdmiPmgrCount     = 0u;
+}
+
+static void PowerOffFixedHdmiRailsLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
+    for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
+        if (!port->Present || !port->FixedHdmi) {
+            continue;
+        }
+        if (port->HdmiPowerRequested) {
+            NTSTATUS pwrSt = TypecCallSmcDp2HdmiPower(0u, NULL);
+            TYPEC_LOG(NT_SUCCESS(pwrSt) ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+                      "port%u (fixed-hdmi): PCON + HDMI +5V power OFF via SMC (status=0x%08x)\n",
+                      port->PortIndex, (uint32_t)pwrSt);
+        }
+        port->HdmiPowerRequested    = FALSE;
+        port->Hdmi5vWasOn           = FALSE;
+        port->HdmiInitialSettleDone = FALSE;
     }
 }
 
@@ -2859,9 +2885,39 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
                             port->HpmUsid           = 0xFFu;
                             port->HdmiHpdActiveHigh = TRUE;
                             port->HdmiHpdPin        = hInfo->HpdGpioPin;
-                            port->HdmiPmgrCount     = hInfo->AtcPmgrPsCount;
-                            for (uint32_t pi = 0u; pi < port->HdmiPmgrCount && pi < ARRAYSIZE(port->HdmiPmgrPas); pi++) {
-                                port->HdmiPmgrPas[pi] = hInfo->AtcPmgrPsPas[pi];
+                            for (uint32_t pi = 0u;
+                                 pi < hInfo->AtcPmgrPsCount && port->HdmiPmgrCount < ARRAYSIZE(port->HdmiPmgrEntryPage);
+                                 pi++) {
+                                uint64_t psPa = hInfo->AtcPmgrPsPas[pi];
+                                uint64_t pagePa;
+                                uint32_t pageIdx = ARRAYSIZE(port->HdmiPmgrPages);
+                                if (psPa == 0ULL) {
+                                    continue;
+                                }
+                                pagePa = psPa & ~0xFFFULL;
+                                for (uint32_t m = 0u; m < port->HdmiPmgrPageCount; m++) {
+                                    if (port->HdmiPmgrPagePas[m] == pagePa) {
+                                        pageIdx = m;
+                                        break;
+                                    }
+                                }
+                                if (pageIdx == ARRAYSIZE(port->HdmiPmgrPages) &&
+                                    port->HdmiPmgrPageCount < ARRAYSIZE(port->HdmiPmgrPages)) {
+                                    PHYSICAL_ADDRESS pmgrPa;
+                                    volatile uint8_t *mapped;
+                                    pmgrPa.QuadPart = (LONGLONG)pagePa;
+                                    mapped = MapMmio(pmgrPa, 0x1000u, FALSE);
+                                    if (mapped != NULL) {
+                                        pageIdx = port->HdmiPmgrPageCount++;
+                                        port->HdmiPmgrPagePas[pageIdx] = pagePa;
+                                        port->HdmiPmgrPages[pageIdx]   = mapped;
+                                    }
+                                }
+                                if (pageIdx < port->HdmiPmgrPageCount) {
+                                    uint32_t ei = port->HdmiPmgrCount++;
+                                    port->HdmiPmgrEntryPage[ei] = (uint8_t)pageIdx;
+                                    port->HdmiPmgrEntryOff[ei]  = (uint16_t)(psPa & 0xFFFULL);
+                                }
                             }
 
                             pa.QuadPart    = (LONGLONG)hInfo->AtcCorePa;
@@ -2914,23 +2970,32 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
                                 port->Snapshot.HpmUsid    = 0xFFu;
                                 port->Snapshot.ModeFourCc = 0x494D4448u; /* 'HDMI' */
                                 TYPEC_LOG(DPFLTR_INFO_LEVEL,
-                                          "port%u (fixed-hdmi) discovered from live ADT: core=0x%llx axi=0x%llx xbar=0x%llx hpd_gpio=0x%llx[%u] pmgr=%u tunables=(%u,%u)\n",
+                                          "port%u (fixed-hdmi) discovered from live ADT: core=0x%llx+0x%lx axi=0x%llx+0x%lx xbar=0x%llx hpd_gpio=0x%llx[%u] pmgr=%u(%u pg) tunables=(%u,%u)\n",
                                           hp,
                                           (unsigned long long)hInfo->AtcCorePa,
+                                          port->CoreLen,
                                           (unsigned long long)hInfo->AtcAxi2afPa,
+                                          port->Axi2afLen,
                                           (unsigned long long)hInfo->AtcDpXbarPa,
                                           (unsigned long long)hInfo->HpdGpioPa,
                                           hInfo->HpdGpioPin,
                                           port->HdmiPmgrCount,
+                                          port->HdmiPmgrPageCount,
                                           port->AdtAxiTunableCount,
                                           port->AdtCmnTunableCount);
                             } else {
+                                UnmapFixedHdmiPmgrPages(port);
                                 if (port->DpXbar != NULL)      { MmUnmapIoSpace((PVOID)port->DpXbar, port->DpXbarLen); port->DpXbar = NULL; port->DpXbarLen = 0; }
                                 if (port->Core != NULL)        { MmUnmapIoSpace((PVOID)port->Core, port->CoreLen); port->Core = NULL; port->CoreLen = 0; }
                                 if (port->Axi2af != NULL)      { MmUnmapIoSpace((PVOID)port->Axi2af, port->Axi2afLen); port->Axi2af = NULL; port->Axi2afLen = 0; }
                                 if (port->HdmiHpdGpio != NULL) { MmUnmapIoSpace((PVOID)port->HdmiHpdGpio, port->HdmiHpdGpioLen); port->HdmiHpdGpio = NULL; port->HdmiHpdGpioLen = 0; }
                                 port->FixedHdmi = FALSE;
                             }
+                        } else if (hInfo->AtcUnsupportedLayout) {
+                            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                                      "port%u (fixed-hdmi): skipping unverified atc-phy reg layout (entries=%u; verified layout is 30-entry T6030/T8122)\n",
+                                      hInfo->AtcUnsupportedPortIndex,
+                                      hInfo->AtcUnsupportedRegCount);
                         }
                         ExFreePoolWithTag(hInfo, APPLE_TYPEC_TAG);
                     }
@@ -3007,7 +3072,12 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
         WdfWorkItemFlush(ctx->PollWorkItem);
     }
 
+    WdfWaitLockAcquire(ctx->Lock, NULL);
+    PowerOffFixedHdmiRailsLocked(ctx);
+    WdfWaitLockRelease(ctx->Lock);
+
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+        UnmapFixedHdmiPmgrPages(&ctx->Ports[p]);
         UnmapIf(&ctx->Ports[p].DpXbar,  &ctx->Ports[p].DpXbarLen);
         UnmapIf(&ctx->Ports[p].Core,    &ctx->Ports[p].CoreLen);
         UnmapIf(&ctx->Ports[p].Axi2af,  &ctx->Ports[p].Axi2afLen);
@@ -3120,6 +3190,10 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
             continue;
         }
         if (port->FixedHdmi) {
+            /* Always re-request PCON + HDMI +5V rails after any D0Exit -> D0Entry transition. */
+            port->HdmiPowerRequested    = FALSE;
+            port->Hdmi5vWasOn           = FALSE;
+            port->HdmiInitialSettleDone = FALSE;
             PollOnePortLocked(ctx, port, TRUE);
             continue;
         }
@@ -3194,6 +3268,9 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     WdfWaitLockAcquire(ctx->Lock, NULL);
     WdfWaitLockAcquire(ctx->DpLock, NULL);
     WdfWaitLockRelease(ctx->DpLock);
+    if (TargetState != WdfPowerDeviceD0) {
+        PowerOffFixedHdmiRailsLocked(ctx);
+    }
     WdfWaitLockRelease(ctx->Lock);
     ctx->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&

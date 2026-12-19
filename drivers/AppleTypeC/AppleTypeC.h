@@ -86,7 +86,11 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     ULONG                     HdmiHpdGpioLen;
     uint32_t                  HdmiLastGpioCfg;
     uint32_t                  HdmiPmgrCount;
-    uint64_t                  HdmiPmgrPas[8];
+    uint32_t                  HdmiPmgrPageCount;
+    uint64_t                  HdmiPmgrPagePas[8];
+    volatile uint8_t         *HdmiPmgrPages[8];
+    uint8_t                   HdmiPmgrEntryPage[8];
+    uint16_t                  HdmiPmgrEntryOff[8];
     uint32_t                  AdtAxiTunableCount;
     AURA_USBC_TUNABLE_TRIPLE *AdtAxiTunables;
     uint32_t                  AdtCmnTunableCount;

@@ -2287,12 +2287,16 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
 
 static NTSTATUS DispExtFindConnectedPort(
     _In_ PDISPEXT_CONTEXT Ctx,
-    _Out_ uint32_t *OutPort)
+    _Out_ uint32_t *OutPort,
+    _Out_opt_ BOOLEAN *OutIsDp2Hdmi)
 {
     APPLE_TYPEC_STATUS_RESPONSE TcSt;
     uint32_t i;
 
     *OutPort = 0xFFFFFFFFu;
+    if (OutIsDp2Hdmi != NULL) {
+        *OutIsDp2Hdmi = FALSE;
+    }
     RtlZeroMemory(&TcSt, sizeof(TcSt));
     if (!NT_SUCCESS(DispExtCallTypeCIoctl(
             IOCTL_APPLE_TYPEC_GET_STATUS, NULL, 0, &TcSt, sizeof(TcSt)))) {
@@ -2303,11 +2307,17 @@ static NTSTATUS DispExtFindConnectedPort(
         TcSt.Ports[Ctx->PortIndex].Present == 1u &&
         TcSt.Ports[Ctx->PortIndex].DpConn != 0u) {
         *OutPort = Ctx->PortIndex;
+        if (OutIsDp2Hdmi != NULL) {
+            *OutIsDp2Hdmi = (TcSt.Ports[Ctx->PortIndex].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+        }
         return STATUS_SUCCESS;
     }
     for (i = 0u; i < APPLE_TYPEC_MAX_PORTS; i++) {
         if (TcSt.Ports[i].Present == 1u && TcSt.Ports[i].DpConn != 0u) {
             *OutPort = i;
+            if (OutIsDp2Hdmi != NULL) {
+                *OutIsDp2Hdmi = (TcSt.Ports[i].ModeFourCc == 0x494D4448u) ? TRUE : FALSE;
+            }
             return STATUS_SUCCESS;
         }
     }
@@ -2370,11 +2380,12 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
     uint32_t BestIdx = 0;
     uint32_t BestScore = 0;
     uint32_t SelectedPort = 0xFFFFFFFFu;
+    BOOLEAN SelectedIsDp2Hdmi = FALSE;
     uint32_t TargetSlot = 0u;
     uint32_t i;
 
     /* Step 0: Find an active DP Alt-Mode USB-C port and select its dcpext head slot */
-    Status = DispExtFindConnectedPort(Ctx, &SelectedPort);
+    Status = DispExtFindConnectedPort(Ctx, &SelectedPort, &SelectedIsDp2Hdmi);
     if (!NT_SUCCESS(Status)) {
         /*
          * No USB-C port currently has DP Alt-Mode active. Leave unbooted dcpext /
@@ -2424,6 +2435,7 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
 
     Ctx->ActiveHead = Head;
     Head->PortIndex = SelectedPort;
+    Head->IsDp2Hdmi = SelectedIsDp2Hdmi;
     Ctx->PortIndex = SelectedPort;
     Ctx->Status.PortIndex = SelectedPort;
 
@@ -2443,7 +2455,9 @@ static NTSTATUS DispExtBringupPipeline(_Inout_ PDISPEXT_CONTEXT Ctx)
             return Status;
         }
 
-        DispExtEnsureHeadPmgrOn(Head);
+        if (Head->IsDp2Hdmi) {
+            DispExtEnsureHeadPmgrOn(Head);
+        }
 
         Pa.QuadPart = (LONGLONG)Head->CoprocPa;
         Head->CoprocBase = (PUCHAR)MmMapIoSpaceEx(Pa, Head->CoprocSize, PAGE_READWRITE | PAGE_NOCACHE);
@@ -3166,8 +3180,10 @@ static VOID DispExtTeardownLink(_Inout_ PDISPEXT_CONTEXT Ctx, _Inout_opt_ PDISPE
         (VOID)DispExtIbootCmd(Head, ASI_DCP_IB_OP_SET_POWER, PwrReq, PwrLen, NULL, 0u, NULL, TRUE);
     }
 
-    /* Release display, drop HPD, and inform dcpext that the DP sink detached */
-    (VOID)DispExtDptxSvcCall(Head, Head->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
+    /* Release display (fixed HDMI PCON heads), drop HPD, and inform dcpext that the DP sink detached */
+    if (Head->IsDp2Hdmi) {
+        (VOID)DispExtDptxSvcCall(Head, Head->DptxWireV2 ? 8u : 0u, 7u, NULL, 0u, 16u, 0u, 16u);
+    }
     asi_dcpdptx_hotplug_cmd_pack(false, HpdCmd);
     (VOID)DispExtDptxSvcCall(Head, 8u, 8u, HpdCmd, sizeof(HpdCmd), 12u, sizeof(HpdCmd), 12u);
 
@@ -3314,7 +3330,7 @@ static VOID DispExtWorkerThreadRoutine(_In_ PVOID StartContext)
             if (HotplugTick >= ScanPeriod) {
                 uint32_t ConnectedPort = 0xFFFFFFFFu;
                 HotplugTick = 0;
-                if (NT_SUCCESS(DispExtFindConnectedPort(Ctx, &ConnectedPort))) {
+                if (NT_SUCCESS(DispExtFindConnectedPort(Ctx, &ConnectedPort, NULL))) {
                     DispExtSleepMs(5u);
                     if (!NT_SUCCESS(DispExtBringupPipeline(Ctx))) {
                         DispExtSleepMs(150u);

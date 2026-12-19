@@ -1258,6 +1258,9 @@ typedef struct _APPLE_ADT_DP2HDMI_INFO {
     uint32_t AtcPortValid;
     uint32_t AtcPortIndex;
     uint32_t AtcPlugOrientation;
+    uint32_t AtcUnsupportedLayout;
+    uint32_t AtcUnsupportedPortIndex;
+    uint32_t AtcUnsupportedRegCount;
     uint64_t AtcCorePa;
     uint64_t AtcCoreSize;
     uint64_t AtcAxi2afPa;
@@ -1278,7 +1281,10 @@ typedef struct _APPLE_ADT_DP2HDMI_WALK_CTX {
     /* Per-atc-phy candidate slots */
     uint32_t AtcPortType[APPLE_ADT_USB_MAX_PORTS];
     uint32_t AtcPlugOrient[APPLE_ADT_USB_MAX_PORTS];
+    uint32_t AtcRegCount[APPLE_ADT_USB_MAX_PORTS];
+    uint32_t AtcLayoutValid[APPLE_ADT_USB_MAX_PORTS];
     uint64_t AtcCoreBus[APPLE_ADT_USB_MAX_PORTS];
+    uint64_t AtcCoreSpan[APPLE_ADT_USB_MAX_PORTS];
     uint64_t AtcAxi2afBus[APPLE_ADT_USB_MAX_PORTS];
     uint64_t AtcAxi2afSz[APPLE_ADT_USB_MAX_PORTS];
     uint64_t AtcDpXbarBus[APPLE_ADT_USB_MAX_PORTS];
@@ -1375,11 +1381,62 @@ AppleAdtDp2HdmiCallback(
                 w->AtcPortType[idx] = AppleAdtRd32(propVal);
             } else if (AppleAdtStrEq(propName, 32u, "atc-plug-orientation") && propSize >= 4u) {
                 w->AtcPlugOrient[idx] = AppleAdtRd32(propVal);
-            } else if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 30u * 16u) {
-                /* T8122/T603x atc-phy: reg[3]=core (0x4c000 span), reg[29]=axi2af (0x8000 span) */
-                w->AtcCoreBus[idx]   = AppleAdtRd64(propVal + 3u * 16u);
-                w->AtcAxi2afBus[idx] = AppleAdtRd64(propVal + 29u * 16u);
-                w->AtcAxi2afSz[idx]  = AppleAdtRd64(propVal + 29u * 16u + 8u);
+            } else if (AppleAdtStrEq(propName, 32u, "reg")) {
+                /*
+                 * Only engage on the verified 30-entry T6030/T8122 atc-phy reg[] layout:
+                 *   reg[2]  = core + 0x44000 (>= 0x4000, ATC_FABRIC)
+                 *   reg[3]  = core + 0x00000 (>= 0x4000, ACIOPHY_TOP, 4 KiB aligned)
+                 *   reg[14] = core + 0x07000 (>= 0x4000, TX_DP_CTRL0)
+                 *   reg[25] = core + 0x16000 (>= 0x4000, AUX_TOP)
+                 *   reg[28] = core + 0x20000 (>= 0x4000, ATCPHY_POWER_CTRL)
+                 *   reg[2..28] all lie within [core, core + 0x4C000]
+                 *   reg[29] = axi2af (>= 0x8000, 4 KiB aligned)
+                 * Other layouts (e.g. 28-entry T6020 or 44-entry T604x/T605x) are skipped.
+                 */
+                w->AtcRegCount[idx] = propSize / 16u;
+                w->AtcLayoutValid[idx] = 0u;
+                if (propSize == 30u * 16u) {
+                    uint64_t coreBase   = AppleAdtRd64(propVal + 3u * 16u);
+                    uint64_t coreSize   = AppleAdtRd64(propVal + 3u * 16u + 8u);
+                    uint64_t fabBase    = AppleAdtRd64(propVal + 2u * 16u);
+                    uint64_t fabSize    = AppleAdtRd64(propVal + 2u * 16u + 8u);
+                    uint64_t dpCtrlBase = AppleAdtRd64(propVal + 14u * 16u);
+                    uint64_t dpCtrlSize = AppleAdtRd64(propVal + 14u * 16u + 8u);
+                    uint64_t auxBase    = AppleAdtRd64(propVal + 25u * 16u);
+                    uint64_t auxSize    = AppleAdtRd64(propVal + 25u * 16u + 8u);
+                    uint64_t pwrBase    = AppleAdtRd64(propVal + 28u * 16u);
+                    uint64_t pwrSize    = AppleAdtRd64(propVal + 28u * 16u + 8u);
+                    uint64_t axiBase    = AppleAdtRd64(propVal + 29u * 16u);
+                    uint64_t axiSize    = AppleAdtRd64(propVal + 29u * 16u + 8u);
+                    if (coreBase != 0ULL && (coreBase & 0xFFFULL) == 0ULL && coreSize >= 0x4000ULL &&
+                        fabBase == coreBase + 0x44000ULL && fabSize >= 0x4000ULL &&
+                        dpCtrlBase == coreBase + 0x07000ULL && dpCtrlSize >= 0x4000ULL &&
+                        auxBase == coreBase + 0x16000ULL && auxSize >= 0x4000ULL &&
+                        pwrBase == coreBase + 0x20000ULL && pwrSize >= 0x4000ULL &&
+                        axiBase != 0ULL && (axiBase & 0xFFFULL) == 0ULL && axiSize >= 0x8000ULL) {
+                        uint64_t maxEnd = coreBase + coreSize;
+                        int boundsOk = 1;
+                        for (uint32_t r = 2u; r <= 28u; ++r) {
+                            uint64_t rAddr = AppleAdtRd64(propVal + r * 16u);
+                            uint64_t rSize = AppleAdtRd64(propVal + r * 16u + 8u);
+                            uint64_t rEnd  = rAddr + rSize;
+                            if (rSize == 0ULL || rEnd < rAddr ||
+                                rAddr < coreBase || rEnd > coreBase + 0x4C000ULL) {
+                                boundsOk = 0;
+                                break;
+                            }
+                            if (rEnd > maxEnd)
+                                maxEnd = rEnd;
+                        }
+                        if (boundsOk && (maxEnd - coreBase) >= 0x48000ULL) {
+                            w->AtcCoreBus[idx]     = coreBase;
+                            w->AtcCoreSpan[idx]    = maxEnd - coreBase;
+                            w->AtcAxi2afBus[idx]   = axiBase;
+                            w->AtcAxi2afSz[idx]    = axiSize;
+                            w->AtcLayoutValid[idx] = 1u;
+                        }
+                    }
+                }
             } else if (AppleAdtStrEq(propName, 32u, "clock-gates") && propSize >= 4u) {
                 uint32_t n = propSize / 4u;
                 if (n > APPLE_ADT_DP2HDMI_MAX_GATES)
@@ -1453,17 +1510,37 @@ AppleAdtQueryDp2Hdmi(const uint8_t *buf, uint32_t size, APPLE_ADT_DP2HDMI_INFO *
     }
 
     for (uint32_t idx = 0u; idx < APPLE_ADT_USB_MAX_PORTS; ++idx) {
-        if (w.AtcPortType[idx] == 6u && w.AtcCoreBus[idx] != 0ULL) {
+        if (w.AtcPortType[idx] != 6u)
+            continue;
+        if (!w.AtcLayoutValid[idx] || w.AtcCoreBus[idx] == 0ULL || w.AtcCoreSpan[idx] < 0x48000ULL) {
+            if (!out->AtcUnsupportedLayout) {
+                out->AtcUnsupportedLayout    = 1u;
+                out->AtcUnsupportedPortIndex = idx;
+                out->AtcUnsupportedRegCount  = w.AtcRegCount[idx];
+            }
+            continue;
+        }
+        {
+            uint64_t corePa = AppleAdtTranslateArmIoAddr(
+                w.Ranges, w.RangeCount, w.AtcCoreBus[idx], w.AtcCoreSpan[idx]);
+            uint64_t axiSz  = 0x8000ULL;
+            uint64_t axiPa  = AppleAdtTranslateArmIoAddr(
+                w.Ranges, w.RangeCount, w.AtcAxi2afBus[idx], axiSz);
+            if (corePa == 0ULL || axiPa == 0ULL) {
+                if (!out->AtcUnsupportedLayout) {
+                    out->AtcUnsupportedLayout    = 1u;
+                    out->AtcUnsupportedPortIndex = idx;
+                    out->AtcUnsupportedRegCount  = w.AtcRegCount[idx];
+                }
+                continue;
+            }
             out->AtcPortValid       = 1u;
             out->AtcPortIndex       = idx;
             out->AtcPlugOrientation = w.AtcPlugOrient[idx];
-            out->AtcCoreSize        = 0x4C000ULL;
-            out->AtcCorePa          = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AtcCoreBus[idx], out->AtcCoreSize);
-            if (w.AtcAxi2afBus[idx] != 0ULL) {
-                uint64_t sz = (w.AtcAxi2afSz[idx] >= 0x8000ULL) ? 0x8000ULL : w.AtcAxi2afSz[idx];
-                out->AtcAxi2afSize = sz;
-                out->AtcAxi2afPa   = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AtcAxi2afBus[idx], sz);
-            }
+            out->AtcCoreSize        = w.AtcCoreSpan[idx];
+            out->AtcCorePa          = corePa;
+            out->AtcAxi2afSize      = axiSz;
+            out->AtcAxi2afPa        = axiPa;
             if (w.AtcDpXbarBus[idx] != 0ULL && w.AtcDpXbarSz[idx] != 0ULL) {
                 out->AtcDpXbarSize = w.AtcDpXbarSz[idx];
                 out->AtcDpXbarPa   = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.AtcDpXbarBus[idx], w.AtcDpXbarSz[idx]);
