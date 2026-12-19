@@ -485,12 +485,18 @@ typedef struct _NTASI_MCA_ADAPTER {
     /*
      * ---- capture ------------------------------------------------------
      *
-     * LOCK ORDER: CaptureLock then HwLock, never the other way round.  The
-     * capture drain holds CaptureLock and calls into AppleMcaSpeakerSafety,
-     * which takes HwLock itself; nothing that holds HwLock ever reaches back
-     * into the capture path.
+     * LOCK ORDER: JackLock -> DmaResourceLock -> CaptureLock -> HwLock, never
+     * the other way round.
+     *   - JackLock (WDFWAITLOCK, PASSIVE_LEVEL): jack I2C, headset mic/headphone
+     *     start/stop, JackClockRefCount, JackReady, HeadphonePrepared.
+     *   - DmaResourceLock (WDFWAITLOCK, PASSIVE_LEVEL): dynamic Adapter->Dart
+     *     map/unmap + TLB flush and AdmacRxCarveoutBitmap / AdmacTxCarveoutBitmap.
+     *   - CaptureLock (WDFSPINLOCK, DISPATCH_LEVEL): ring state, timer drain/refill,
+     *     ADMAC/SERDES stop, JackClusterPowered.
+     *   - HwLock (WDFSPINLOCK, DISPATCH_LEVEL): thermal safety / T8103 interlock.
      */
     WDFSPINLOCK         CaptureLock;
+    WDFWAITLOCK         DmaResourceLock;
     WDFTIMER            CaptureTimer;
     ULONG               LastHeadphonePacketDiag[6];
     ULONG               HeadphoneReportTicks;
@@ -542,6 +548,7 @@ typedef struct _NTASI_MCA_ADAPTER {
     BOOLEAN             HeadphonePrepared;
     BOOLEAN             HeadphoneUnmuted;
     BOOLEAN             HeadphoneClockHeld;
+    BOOLEAN             JackClusterPowered; /* synchronized under CaptureLock */
     ULONG               JackClockRefCount;
     ULONG               JackClockRate;
     ULONG               JackPollTicks;
