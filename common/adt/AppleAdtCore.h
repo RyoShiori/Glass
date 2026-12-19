@@ -1702,4 +1702,321 @@ AppleAdtQueryAtcPhyDpTunables(
         *cmnCount = w.CmnCount;
 }
 
+/* -------------------------------------------------------------------------
+ * Live-ADT SIO + external DP/HDMI audio discovery (T6030 / M1-M3 SIO-DMA).
+ * ------------------------------------------------------------------------- */
+
+#define APPLE_ADT_SIO_MAX_SEGMENTS    8u
+#define APPLE_ADT_SIO_MAX_TUNABLES    512u
+#define APPLE_ADT_SIO_MAX_MAP_RANGE   256u
+#define APPLE_ADT_SIO_MAX_DMASHIM     512u
+#define APPLE_ADT_SIO_MAX_DEVTYPE     256u
+#define APPLE_ADT_SIO_MAX_PMGR_PAS    16u
+#define APPLE_ADT_SIO_MAX_DP_PORTS    2u
+
+typedef struct _APPLE_ADT_SIO_SEGMENT {
+    uint64_t Phys;
+    uint64_t Remap;
+    uint32_t Size;
+    uint32_t Flags;
+} APPLE_ADT_SIO_SEGMENT;
+
+typedef struct _APPLE_ADT_SIO_DP_PORT {
+    uint32_t Valid;
+    uint32_t Phandle;
+    uint32_t DmaChan;
+    uint32_t DataShape;
+    uint32_t Fifo;
+    uint32_t Threshold;
+    uint32_t PowerGateId;
+    uint32_t PmgrPsCount;
+    uint64_t PmgrPsPas[APPLE_ADT_PMGR_MAX_CHAIN];
+} APPLE_ADT_SIO_DP_PORT;
+
+typedef struct _APPLE_ADT_SIO_DPAUDIO_INFO {
+    uint32_t Valid;
+    uint32_t ChipId;
+
+    uint64_t SioAscPa;
+    uint64_t SioAscSize;
+    uint32_t SioIrqs[4];
+    uint32_t SioIrqCount;
+    uint32_t SioPowerGateId;
+
+    uint64_t SioDartPa;
+    uint64_t SioDartSize;
+    uint32_t SioDartSid;
+    uint32_t SioDartIsT8110;
+
+    uint32_t SegmentCount;
+    APPLE_ADT_SIO_SEGMENT Segments[APPLE_ADT_SIO_MAX_SEGMENTS];
+
+    uint32_t TunablesLen;
+    uint8_t  Tunables[APPLE_ADT_SIO_MAX_TUNABLES];
+    uint32_t MapRangeLen;
+    uint8_t  MapRange[APPLE_ADT_SIO_MAX_MAP_RANGE];
+    uint32_t DmashimLen;
+    uint8_t  Dmashim[APPLE_ADT_SIO_MAX_DMASHIM];
+    uint32_t DeviceTypeLen;
+    uint8_t  DeviceType[APPLE_ADT_SIO_MAX_DEVTYPE];
+
+    uint32_t SioPmgrPsCount;
+    uint64_t SioPmgrPsPas[APPLE_ADT_SIO_MAX_PMGR_PAS];
+
+    uint32_t DcpExtAudioPhandle[APPLE_ADT_SIO_MAX_DP_PORTS];
+    APPLE_ADT_SIO_DP_PORT Ports[APPLE_ADT_SIO_MAX_DP_PORTS];
+} APPLE_ADT_SIO_DPAUDIO_INFO;
+
+static __inline uint32_t
+AppleAdtResolvePmgrPsChainByName(
+    const uint8_t *buf,
+    uint32_t size,
+    const char *devName,
+    uint64_t *outPsPas,
+    uint32_t maxPas)
+{
+    APPLE_ADT_PMGR_QUERY q;
+    uint8_t *raw = (uint8_t *)&q;
+    uint32_t devCount;
+    uint16_t foundId2 = 0u;
+
+    if (!buf || size < 64u || !devName || !outPsPas || maxPas == 0u)
+        return 0u;
+    for (size_t i = 0; i < sizeof(q); ++i)
+        raw[i] = 0u;
+
+    (void)AppleAdtWalkProps(buf, size, AppleAdtPmgrQueryCallback, &q);
+    if (!q.PmgrDevices || q.PmgrDevicesSize < 48u)
+        return 0u;
+
+    devCount = q.PmgrDevicesSize / 48u;
+    for (uint32_t d = 0u; d < devCount; ++d) {
+        const uint8_t *e = q.PmgrDevices + d * 48u;
+        uint8_t flags = e[0];
+        if ((flags & 0x10u) != 0u)
+            continue;
+        if (AppleAdtStrEq((const char *)(e + 32u), 16u, devName)) {
+            foundId2 = (uint16_t)((uint32_t)e[26] | ((uint32_t)e[27] << 8));
+            break;
+        }
+    }
+    if (foundId2 == 0u)
+        return 0u;
+    return AppleAdtResolvePmgrPsChain(buf, size, (uint32_t)foundId2, outPsPas, maxPas);
+}
+
+static __inline void
+AppleAdtAppendUniquePa(uint64_t *dst, uint32_t *count, uint32_t cap, uint64_t pa)
+{
+    if (!dst || !count || pa == 0ULL)
+        return;
+    for (uint32_t i = 0u; i < *count; ++i) {
+        if (dst[i] == pa)
+            return;
+    }
+    if (*count < cap)
+        dst[(*count)++] = pa;
+}
+
+typedef struct _APPLE_ADT_SIO_WALK_CTX {
+    APPLE_ADT_SIO_DPAUDIO_INFO *Out;
+    uint32_t RangeCount;
+    APPLE_ADT_ARMIO_RANGE Ranges[APPLE_ADT_MAX_ARMIO_RANGES];
+    uint64_t SioAscBus;
+    uint64_t SioDartBus;
+
+    /* Per-/arm-io/dp-audio{0..7} entries collected in a single pass */
+    APPLE_ADT_SIO_DP_PORT DpAudioNodes[8];
+} APPLE_ADT_SIO_WALK_CTX;
+
+static __inline int
+AppleAdtSioDpAudioCallback(
+    const char *const *path,
+    const uint32_t *pathLen,
+    uint32_t depth,
+    const char *propName,
+    const uint8_t *propVal,
+    uint32_t propSize,
+    uint32_t propRawSize,
+    void *userCtx)
+{
+    APPLE_ADT_SIO_WALK_CTX *w = (APPLE_ADT_SIO_WALK_CTX *)userCtx;
+    APPLE_ADT_SIO_DPAUDIO_INFO *o = w->Out;
+    uint32_t idx = 0u;
+    (void)propRawSize;
+
+    if (depth == 1u) {
+        if (AppleAdtStrEq(path[1], pathLen[1], "chosen") &&
+            AppleAdtStrEq(propName, 32u, "chip-id") && propSize >= 4u) {
+            uint32_t c = AppleAdtRd32(propVal);
+            if (c >= 0x6000u && c <= 0xFFFFu)
+                o->ChipId = c;
+        } else if (AppleAdtStrEq(path[1], pathLen[1], "arm-io") &&
+                   AppleAdtStrEq(propName, 32u, "ranges") && propSize >= 24u) {
+            w->RangeCount = AppleAdtParseArmIoRanges(
+                propVal, propSize, w->Ranges, APPLE_ADT_MAX_ARMIO_RANGES);
+        }
+        return 1;
+    }
+    if (depth < 2u || !AppleAdtStrEq(path[1], pathLen[1], "arm-io"))
+        return 1;
+
+    if (depth == 2u) {
+        if (AppleAdtStrEq(path[2], pathLen[2], "sio")) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                w->SioAscBus  = AppleAdtRd64(propVal + 0u);
+                o->SioAscSize = AppleAdtRd64(propVal + 8u);
+            } else if (AppleAdtStrEq(propName, 32u, "interrupts") && propSize >= 4u) {
+                uint32_t n = propSize / 4u;
+                if (n > 4u) n = 4u;
+                o->SioIrqCount = n;
+                for (uint32_t i = 0u; i < n; ++i)
+                    o->SioIrqs[i] = AppleAdtRd32(propVal + i * 4u);
+            } else if (AppleAdtStrEq(propName, 32u, "power-gates") && propSize >= 4u) {
+                o->SioPowerGateId = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "segment-ranges") && propSize >= 32u) {
+                uint32_t n = propSize / 32u;
+                if (n > APPLE_ADT_SIO_MAX_SEGMENTS) n = APPLE_ADT_SIO_MAX_SEGMENTS;
+                o->SegmentCount = n;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint8_t *s = propVal + i * 32u;
+                    o->Segments[i].Phys  = AppleAdtRd64(s + 0u);
+                    o->Segments[i].Remap = AppleAdtRd64(s + 16u);
+                    o->Segments[i].Size  = AppleAdtRd32(s + 24u);
+                    o->Segments[i].Flags = AppleAdtRd32(s + 28u);
+                }
+            } else if (AppleAdtStrEq(propName, 32u, "asio-ascwrap-tunables") &&
+                       propSize <= APPLE_ADT_SIO_MAX_TUNABLES) {
+                o->TunablesLen = propSize;
+                for (uint32_t i = 0u; i < propSize; ++i)
+                    o->Tunables[i] = propVal[i];
+            } else if (AppleAdtStrEq(propName, 32u, "map-range") &&
+                       propSize <= APPLE_ADT_SIO_MAX_MAP_RANGE) {
+                o->MapRangeLen = propSize;
+                for (uint32_t i = 0u; i < propSize; ++i)
+                    o->MapRange[i] = propVal[i];
+            } else if (AppleAdtStrEq(propName, 32u, "dmashim") &&
+                       propSize <= APPLE_ADT_SIO_MAX_DMASHIM) {
+                o->DmashimLen = propSize;
+                for (uint32_t i = 0u; i < propSize; ++i)
+                    o->Dmashim[i] = propVal[i];
+            } else if (AppleAdtStrEq(propName, 32u, "device-type") &&
+                       propSize <= APPLE_ADT_SIO_MAX_DEVTYPE) {
+                o->DeviceTypeLen = propSize;
+                for (uint32_t i = 0u; i < propSize; ++i)
+                    o->DeviceType[i] = propVal[i];
+            }
+        } else if (AppleAdtStrEq(path[2], pathLen[2], "dart-sio")) {
+            if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 16u) {
+                w->SioDartBus  = AppleAdtRd64(propVal + 0u);
+                o->SioDartSize = AppleAdtRd64(propVal + 8u);
+            } else if (AppleAdtStrEq(propName, 32u, "compatible")) {
+                if (AppleAdtCompatListContains(propVal, propSize, "dart,t8110"))
+                    o->SioDartIsT8110 = 1u;
+            }
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "dcpext",
+                                            APPLE_ADT_SIO_MAX_DP_PORTS, &idx)) {
+            if (AppleAdtStrEq(propName, 32u, "audio") && propSize >= 4u) {
+                o->DcpExtAudioPhandle[idx] = AppleAdtRd32(propVal);
+            }
+        } else if (AppleAdtMatchIndexedNode(path[2], pathLen[2], "dp-audio", 8u, &idx)) {
+            APPLE_ADT_SIO_DP_PORT *dp = &w->DpAudioNodes[idx];
+            if (AppleAdtStrEq(propName, 32u, "AAPL,phandle") && propSize >= 4u) {
+                dp->Phandle = AppleAdtRd32(propVal);
+            } else if (AppleAdtStrEq(propName, 32u, "dma-channels") && propSize >= 20u) {
+                dp->DmaChan   = AppleAdtRd32(propVal + 0u);
+                dp->DataShape = AppleAdtRd32(propVal + 4u);
+                dp->Fifo      = AppleAdtRd32(propVal + 12u);
+                dp->Threshold = AppleAdtRd32(propVal + 16u);
+                dp->Valid     = (dp->DmaChan != 0u) ? 1u : 0u;
+            } else if (AppleAdtStrEq(propName, 32u, "power-gates") && propSize >= 4u) {
+                dp->PowerGateId = AppleAdtRd32(propVal);
+            }
+        }
+    } else if (depth == 3u &&
+               AppleAdtStrEq(path[2], pathLen[2], "dart-sio") &&
+               AppleAdtStrEq(path[3], pathLen[3], "mapper-sio")) {
+        if (AppleAdtStrEq(propName, 32u, "reg") && propSize >= 4u) {
+            o->SioDartSid = AppleAdtRd32(propVal);
+        }
+    }
+    return 1;
+}
+
+static __inline int
+AppleAdtQuerySioDpAudio(const uint8_t *buf, uint32_t size, APPLE_ADT_SIO_DPAUDIO_INFO *out)
+{
+    APPLE_ADT_SIO_WALK_CTX w;
+    uint8_t *p;
+    uint64_t chain[APPLE_ADT_PMGR_MAX_CHAIN];
+    uint32_t cnt;
+    uint32_t validPorts = 0u;
+
+    if (!buf || size < 64u || !out)
+        return 0;
+    p = (uint8_t *)out;
+    for (size_t i = 0; i < sizeof(*out); ++i)
+        p[i] = 0u;
+    p = (uint8_t *)&w;
+    for (size_t i = 0; i < sizeof(w); ++i)
+        p[i] = 0u;
+    w.Out = out;
+
+    (void)AppleAdtWalkProps(buf, size, AppleAdtSioDpAudioCallback, &w);
+    if (out->SioAscSize == 0ULL || out->SioDartSize == 0ULL || out->DmashimLen == 0u)
+        return 0;
+
+    out->SioAscPa  = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.SioAscBus, out->SioAscSize);
+    out->SioDartPa = AppleAdtTranslateArmIoAddr(w.Ranges, w.RangeCount, w.SioDartBus, out->SioDartSize);
+    if (out->SioAscPa == 0ULL || out->SioDartPa == 0ULL)
+        return 0;
+
+    /* Match each dcpext{0..1} audio phandle to its /arm-io/dp-audio{N} node. */
+    for (uint32_t s = 0u; s < APPLE_ADT_SIO_MAX_DP_PORTS; ++s) {
+        if (out->DcpExtAudioPhandle[s] == 0u)
+            continue;
+        for (uint32_t n = 0u; n < 8u; ++n) {
+            if (w.DpAudioNodes[n].Valid && w.DpAudioNodes[n].Phandle == out->DcpExtAudioPhandle[s]) {
+                out->Ports[s] = w.DpAudioNodes[n];
+                if (out->Ports[s].DataShape == 0u) out->Ports[s].DataShape = 2u;
+                if (out->Ports[s].Fifo == 0u)      out->Ports[s].Fifo      = 0x800u;
+                if (out->Ports[s].Threshold == 0u) out->Ports[s].Threshold = 0x600u;
+                break;
+            }
+        }
+    }
+
+    /* Power-on chain for SIO itself plus DMA shim domains (SPI_P, UART_P, AUDIO_P)
+     * required before SIO firmware receives key 0x23 (PARAM_DMASHIM_DATA). */
+    if (out->SioPowerGateId != 0u) {
+        cnt = AppleAdtResolvePmgrPsChain(buf, size, out->SioPowerGateId, chain, APPLE_ADT_PMGR_MAX_CHAIN);
+        for (uint32_t i = 0u; i < cnt; ++i)
+            AppleAdtAppendUniquePa(out->SioPmgrPsPas, &out->SioPmgrPsCount, APPLE_ADT_SIO_MAX_PMGR_PAS, chain[i]);
+    }
+    {
+        static const char *const kShimDomains[] = { "SPI_P", "UART_P", "AUDIO_P" };
+        for (uint32_t d = 0u; d < 3u; ++d) {
+            cnt = AppleAdtResolvePmgrPsChainByName(buf, size, kShimDomains[d], chain, APPLE_ADT_PMGR_MAX_CHAIN);
+            for (uint32_t i = 0u; i < cnt; ++i)
+                AppleAdtAppendUniquePa(out->SioPmgrPsPas, &out->SioPmgrPsCount, APPLE_ADT_SIO_MAX_PMGR_PAS, chain[i]);
+        }
+    }
+
+    for (uint32_t s = 0u; s < APPLE_ADT_SIO_MAX_DP_PORTS; ++s) {
+        if (out->Ports[s].Valid) {
+            validPorts++;
+            if (out->Ports[s].PowerGateId != 0u) {
+                out->Ports[s].PmgrPsCount = AppleAdtResolvePmgrPsChain(
+                    buf, size, out->Ports[s].PowerGateId,
+                    out->Ports[s].PmgrPsPas, APPLE_ADT_PMGR_MAX_CHAIN);
+            }
+        }
+    }
+    if (validPorts == 0u)
+        return 0;
+
+    out->Valid = 1u;
+    return 1;
+}
+
 #endif /* APPLE_ADT_CORE_H_ */
