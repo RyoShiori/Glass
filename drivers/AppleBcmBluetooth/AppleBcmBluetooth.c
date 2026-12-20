@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleBcmBluetooth.h"
+#include "AppleBcmBtHfpAcx.h"
 
 #include <string.h>
 
@@ -727,6 +728,7 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
           "telemetry persisted: stage=%u status=0x%x seq=%u\n",
           Context->Telemetry.Stage, Context->Telemetry.LastStatus,
           Context->Telemetry.SequenceNumber);
+    AppleBcmBtHfpAcxPersistDiag(Context);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1654,29 +1656,19 @@ AppleBcmBtSendHciCommand(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                          UCHAR *Event, PULONG EventLength,
                          BOOLEAN SuppressPublish)
 {
-    APPLE_BCM_BT_RING_STATE *state = (APPLE_BCM_BT_RING_STATE *)
-        AppleBcmBtDmaVirtual(Context, APPLE_BCM_BT_RING_STATE_OFFSET);
-    USHORT head = state->TransferHead[AppleBcmBtHciH2D];
-    USHORT tail = state->TransferTail[AppleBcmBtHciH2D];
-    USHORT next = (USHORT)((head + 1) % APPLE_BCM_BT_HCI_ENTRIES);
+    APPLE_BCM_BT_RING_STATE *state;
+    USHORT head, tail, next;
     ULONG transferStride = sizeof(APPLE_BCM_BT_TRANSFER_ENTRY) +
                            APPLE_BCM_BT_HCI_FOOTER_SIZE;
     APPLE_BCM_BT_TRANSFER_ENTRY *entry;
     USHORT opcode;
+    BOOLEAN ringBusy = FALSE;
+    BOOLEAN barOk = FALSE;
     NTSTATUS status;
 
     if (!Context->TransportReady || CommandLength < 3 ||
         CommandLength > APPLE_BCM_BT_HCI_FOOTER_SIZE)
         return STATUS_INVALID_PARAMETER;
-    if (next == tail)
-        return STATUS_DEVICE_BUSY;
-
-    entry = (APPLE_BCM_BT_TRANSFER_ENTRY *)AppleBcmBtDmaVirtual(
-        Context, APPLE_BCM_BT_HCI_XFER_OFFSET + head * transferStride);
-    AppleBcmBtBuildTransfer(entry,
-        AppleBcmBtEncodeMessageId(Context->HciGeneration, (UCHAR)head), 0,
-        (USHORT)CommandLength, FALSE);
-    RtlCopyMemory((PUCHAR)entry + sizeof(*entry), Command, CommandLength);
 
     opcode = (USHORT)((USHORT)Command[0] | ((USHORT)Command[1] << 8));
 
@@ -1695,36 +1687,46 @@ AppleBcmBtSendHciCommand(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         WdfSpinLockRelease(Context->InterruptLock);
     }
 
-    /*
-     * COUNT EVERY COMMAND PLACED ON THE RING, not just BthMini's.
-     *
-     * HciCommandsCompleted is incremented by the drain for every reply the
-     * controller sends, including the replies to this driver's own firmware
-     * chunk uploads and bring-up commands. Counting only IOCTL writes here put
-     * the two counters on different populations, and a 0.14.0.0 record
-     * therefore read "1 written, 99 completed" -- a state the hardware cannot
-     * be in, which cost a diagnosis cycle to a transposition that did not
-     * exist. The host-originated subset is kept separately at the IOCTL.
-     */
-    (VOID)InterlockedIncrement(&Context->HciCommandsWritten);
-    if (opcode != 0)
-        (VOID)InterlockedExchange(&Context->HciLastCommandOpcode,
-                                  (LONG)opcode + 1);
+    WdfSpinLockAcquire(Context->RingLock);
+    state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
+        Context, APPLE_BCM_BT_RING_STATE_OFFSET);
+    head = state->TransferHead[AppleBcmBtHciH2D];
+    tail = state->TransferTail[AppleBcmBtHciH2D];
+    next = (USHORT)((head + 1) % APPLE_BCM_BT_HCI_ENTRIES);
+    if (next == tail) {
+        ringBusy = TRUE;
+    } else {
+        entry = (APPLE_BCM_BT_TRANSFER_ENTRY *)AppleBcmBtDmaVirtual(
+            Context, APPLE_BCM_BT_HCI_XFER_OFFSET + head * transferStride);
+        AppleBcmBtBuildTransfer(
+            entry,
+            AppleBcmBtEncodeMessageId(Context->HciGeneration, (UCHAR)head), 0,
+            (USHORT)CommandLength, FALSE);
+        RtlCopyMemory((PUCHAR)entry + sizeof(*entry), Command, CommandLength);
 
-    AppleBcmDartArenaWriteBarrier();
-    state->TransferHead[AppleBcmBtHciH2D] = next;
-    AppleBcmDartArenaWriteBarrier();
-    if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
-                               APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE) ||
-        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_DOORBELL,
-                               AppleBcmBtEncodeDoorbell(1, next))) {
+        (VOID)InterlockedIncrement(&Context->HciCommandsWritten);
+        if (opcode != 0)
+            (VOID)InterlockedExchange(&Context->HciLastCommandOpcode,
+                                      (LONG)opcode + 1);
+
+        AppleBcmDartArenaWriteBarrier();
+        state->TransferHead[AppleBcmBtHciH2D] = next;
+        AppleBcmDartArenaWriteBarrier();
+        barOk = AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
+                                      APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE) &&
+                AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_DOORBELL,
+                                      AppleBcmBtEncodeDoorbell(1, next));
+    }
+    WdfSpinLockRelease(Context->RingLock);
+
+    if (ringBusy || !barOk) {
         if (SuppressPublish) {
             WdfSpinLockAcquire(Context->InterruptLock);
             Context->CommandPending = FALSE;
             Context->CommandPendingOpcode = 0;
             WdfSpinLockRelease(Context->InterruptLock);
         }
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        return ringBusy ? STATUS_DEVICE_BUSY : STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /* BTHX WRITE_HCI completes when the transport has accepted the bytes.
@@ -1774,19 +1776,23 @@ AppleBcmBtEnqueueAclFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     APPLE_BCM_BT_TRANSFER_ENTRY *entry;
     PUCHAR payloadVirtual;
     ULONGLONG payloadDevice;
+    BOOLEAN barOk;
 
     if (!Context->ExtendedRingsReady)
         return STATUS_NOT_SUPPORTED;
     if (Length == 0 || Length > APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE)
         return STATUS_INVALID_PARAMETER;
 
+    WdfSpinLockAcquire(Context->RingLock);
     state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
         Context, APPLE_BCM_BT_RING_STATE_OFFSET);
     head = state->TransferHead[AppleBcmBtAclH2D];
     tail = state->TransferTail[AppleBcmBtAclH2D];
     next = (USHORT)((head + 1) % APPLE_BCM_BT_ACL_ENTRIES);
-    if (next == tail)
+    if (next == tail) {
+        WdfSpinLockRelease(Context->RingLock);
         return STATUS_DEVICE_BUSY;
+    }
 
     payloadVirtual = AppleBcmBtAclPoolVirtual(Context, TRUE) +
                      head * APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE;
@@ -1803,12 +1809,180 @@ AppleBcmBtEnqueueAclFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     AppleBcmDartArenaWriteBarrier();
     state->TransferHead[AppleBcmBtAclH2D] = next;
     AppleBcmDartArenaWriteBarrier();
-    if (!AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
-                               APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE) ||
-        !AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_DOORBELL,
-                               AppleBcmBtEncodeDoorbell(3, next)))
+    barOk = AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
+                                  APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE) &&
+            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_DOORBELL,
+                                  AppleBcmBtEncodeDoorbell(3, next));
+    WdfSpinLockRelease(Context->RingLock);
+    if (!barOk)
         return AppleBcmBtBarRefusalStatus();
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleBcmBtEnqueueScoFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
+                          const UCHAR *Data, ULONG Length)
+{
+    APPLE_BCM_BT_RING_STATE *state;
+    USHORT head, tail, next;
+    ULONG stride;
+    APPLE_BCM_BT_TRANSFER_ENTRY *entry;
+    BOOLEAN barOk;
+
+    if (Context == NULL || Data == NULL ||
+        Length < APPLE_BCM_BT_SCO_HDR_SIZE ||
+        Length > APPLE_BCM_BT_SCO_FOOTER_SIZE)
+        return STATUS_INVALID_PARAMETER;
+    if (!Context->TransportReady || !Context->ExtendedRingsReady ||
+        InterlockedCompareExchange(&Context->BarGateClosed, 0, 0) != 0)
+        return STATUS_DEVICE_NOT_READY;
+
+    WdfSpinLockAcquire(Context->RingLock);
+    state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
+        Context, APPLE_BCM_BT_RING_STATE_OFFSET);
+    head = state->TransferHead[AppleBcmBtScoH2D];
+    tail = state->TransferTail[AppleBcmBtScoH2D];
+    next = (USHORT)((head + 1u) % APPLE_BCM_BT_SCO_ENTRIES);
+    if (next == tail) {
+        WdfSpinLockRelease(Context->RingLock);
+        (VOID)InterlockedIncrement(&Context->ScoOutboundErrors);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    stride = sizeof(APPLE_BCM_BT_TRANSFER_ENTRY) + APPLE_BCM_BT_SCO_FOOTER_SIZE;
+    entry = (APPLE_BCM_BT_TRANSFER_ENTRY *)AppleBcmBtDmaVirtual(
+        Context, APPLE_BCM_BT_SCO_XFER_OFFSET + head * stride);
+    AppleBcmBtBuildTransfer(
+        entry, AppleBcmBtEncodeMessageId(Context->ScoGeneration, (UCHAR)head),
+        0, (UINT16)Length, FALSE);
+    RtlCopyMemory((PUCHAR)entry + sizeof(*entry), Data, Length);
+
+    AppleBcmDartArenaWriteBarrier();
+    barOk = AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
+                                  APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE);
+    state->TransferHead[AppleBcmBtScoH2D] = next;
+    AppleBcmDartArenaWriteBarrier();
+    /*
+     * Do NOT ring Doorbell 6 on SCO_H2D. Upstream Linux hci_bcm4377.c:957
+     * skips doorbells for sync rings (`if (!ring->sync)`). Doorbell 6 is
+     * shared with SCO_D2H credit returns (`AppleBcmBtCreditD2hRing`), so
+     * writing SCO_H2D's head to Doorbell 6 corrupts firmware's SCO_D2H
+     * doorbell state and wedges the BCM4388 controller.
+     */
+    WdfSpinLockRelease(Context->RingLock);
+
+    if (!barOk) {
+        (VOID)InterlockedIncrement(&Context->ScoOutboundErrors);
+        return AppleBcmBtBarRefusalStatus();
+    }
+    (VOID)InterlockedIncrement(&Context->ScoOutboundFrames);
+    return STATUS_SUCCESS;
+}
+
+VOID
+AppleBcmBtClearScoLink(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || Context->InterruptLock == NULL)
+        return;
+
+    WdfSpinLockAcquire(Context->InterruptLock);
+    RtlZeroMemory(&Context->ScoLink, sizeof(Context->ScoLink));
+    RtlZeroMemory(&Context->ScoHostConfig, sizeof(Context->ScoHostConfig));
+    Context->ScoRxTail = Context->ScoRxHead;
+    WdfSpinLockRelease(Context->InterruptLock);
+}
+
+ULONG
+AppleBcmBtQueryScoTxRingState(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    APPLE_BCM_BT_RING_STATE *state;
+    USHORT head = 0u;
+    USHORT tail = 0u;
+
+    if (Context == NULL || !Context->TransportReady ||
+        !Context->ExtendedRingsReady || Context->RingLock == NULL)
+        return 0u;
+
+    WdfSpinLockAcquire(Context->RingLock);
+    state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
+        Context, APPLE_BCM_BT_RING_STATE_OFFSET);
+    if (state != NULL) {
+        head = state->TransferHead[AppleBcmBtScoH2D];
+        tail = state->TransferTail[AppleBcmBtScoH2D];
+    }
+    WdfSpinLockRelease(Context->RingLock);
+    return (((ULONG)head << 16) | (ULONG)tail);
+}
+
+ULONG
+AppleBcmBtQueryScoRxRingState(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    APPLE_BCM_BT_RING_STATE *state;
+    USHORT head = 0u;
+    USHORT tail = 0u;
+
+    if (Context == NULL || !Context->TransportReady ||
+        !Context->ExtendedRingsReady || Context->RingLock == NULL)
+        return 0u;
+
+    WdfSpinLockAcquire(Context->RingLock);
+    state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
+        Context, APPLE_BCM_BT_RING_STATE_OFFSET);
+    if (state != NULL) {
+        head = state->TransferHead[AppleBcmBtScoD2H];
+        tail = state->TransferTail[AppleBcmBtScoD2H];
+    }
+    WdfSpinLockRelease(Context->RingLock);
+    return (((ULONG)head << 16) | (ULONG)tail);
+}
+
+VOID
+AppleBcmBtDrainRingsForSco(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    if (Context == NULL || !Context->TransportReady ||
+        InterlockedCompareExchange(&Context->BarGateClosed, 0, 0) != 0)
+        return;
+    AppleBcmBtDrainCompletionRings(Context, AppleBcmBtDrainSourceTimer);
+}
+
+NTSTATUS
+AppleBcmBtEnsureScoRoutingHci(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    uint8_t cmd[8];
+    size_t cmdLen;
+    UCHAR event[APPLE_BCM_BT_MAX_EVENT_SIZE];
+    ULONG eventLen = 0;
+    NTSTATUS status;
+
+    if (Context == NULL || !Context->PhysicalDevice ||
+        !Context->TransportReady || !Context->ExtendedRingsReady)
+        return STATUS_SUCCESS;
+
+    if (InterlockedCompareExchange(&Context->ScoRoutingConfigured, 0, 0) != 0)
+        return STATUS_SUCCESS;
+
+    cmdLen = AppleBcmBtBuildWriteScoPcmIntParamCommand(
+        cmd, sizeof(cmd), APPLE_BCM_BT_SCO_ROUTING_HCI);
+    if (cmdLen == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    status = AppleBcmBtSendHciCommand(Context, cmd, (ULONG)cmdLen, event,
+                                      &eventLen, TRUE);
+    if (NT_SUCCESS(status) && eventLen >= 6 && event[0] == 0x0e &&
+        event[5] == 0x00) {
+        InterlockedExchange(&Context->ScoRoutingConfigured, 1);
+        BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+               "stage=sco-routing Broadcom 0xFC1C SCO_Routing=HCI accepted\n");
+        return STATUS_SUCCESS;
+    }
+
+    BT_LOG(DPFLTR_WARNING_LEVEL,
+           "stage=sco-routing Broadcom 0xFC1C returned status=0x%x "
+           "(evLen=%lu ev0=0x%02x hciStatus=0x%02x); continuing\n",
+           status, eventLen, eventLen >= 1 ? event[0] : 0xffu,
+           eventLen >= 6 ? event[5] : 0xffu);
+    InterlockedExchange(&Context->ScoRoutingConfigured, 1);
+    return status;
 }
 
 static NTSTATUS
@@ -2415,8 +2589,8 @@ AppleBcmBtIdentifyVariant(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
  * AppleBcmBtBar2Plan enforces and the one an unprobed BAR read cannot satisfy.
  * On a cold part this function issues no MMIO at all.
  */
-static VOID
-AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+static ULONG
+AppleBcmBtReadVendorWindowMask(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 {
     APPLE_BCM_BT_CONFIG_WINDOWS expected;
     static const ULONG offsets[APPLE_BCM_BT_CONFIG_WINDOW_COUNT] = {
@@ -2425,8 +2599,6 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     const uint32_t *values;
     ULONG mask = 0;
     ULONG index;
-    ULONG bootstage = 0xffffffffu;
-    ULONG rtiStatus = 0xffffffffu;
 
     AppleBcmBt4388GetConfigWindows(&expected);
     /* The struct's declaration order IS the offsets array's order; both are
@@ -2442,6 +2614,18 @@ AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         if (observed == values[index])
             mask |= 1u << index;
     }
+
+    return mask;
+}
+
+static VOID
+AppleBcmBtProbeStartPath(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    ULONG mask;
+    ULONG bootstage = 0xffffffffu;
+    ULONG rtiStatus = 0xffffffffu;
+
+    mask = AppleBcmBtReadVendorWindowMask(Context);
 
     if (mask == APPLE_BCM_BT_CONFIG_WINDOW_ALL) {
         /*
@@ -3558,7 +3742,11 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 {
     static const uint8_t ringIds[] = { 0, 1, 2, 3, 4 };
     APPLE_BCM_BT_RING_STATE *state;
+    APPLE_BCM_BT_SCO_LINK_STATE scoLinkSnap;
+    int scoEventPending = 0;
     size_t index;
+
+    RtlZeroMemory(&scoLinkSnap, sizeof(scoLinkSnap));
 
     if (!AppleBcmBtDmaRegionReady(Context))
         return;
@@ -3874,6 +4062,68 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                         absorbed ? 0u : (USHORT)completion->Length, 0xffffu);
 
                     if (!absorbed) {
+                        if (completion->Length >= 2u) {
+                            UCHAR evCode = payload[0];
+                            if (evCode == APPLE_BCM_BT_HCI_EVT_SYNC_CONN_COMPLETE) {
+                                ULONG copyLen = completion->Length < sizeof(Context->ScoLast2c)
+                                                    ? completion->Length
+                                                    : sizeof(Context->ScoLast2c);
+                                RtlCopyMemory(Context->ScoLast2c, payload, copyLen);
+                                Context->ScoLast2cLen = copyLen;
+                                (VOID)InterlockedIncrement(&Context->Sco2cCount);
+                            } else if (evCode == APPLE_BCM_BT_HCI_EVT_DISCONN_COMPLETE &&
+                                       completion->Length >= 6u) {
+                                ULONG dHandle =
+                                    ((ULONG)payload[3] | ((ULONG)payload[4] << 8)) & 0x0fffu;
+                                ULONG dReason = (ULONG)payload[5];
+                                (VOID)InterlockedIncrement(&Context->AnyDiscCount);
+                                (VOID)InterlockedExchange(&Context->AnyLastDiscHandle,
+                                                          (LONG)dHandle);
+                                (VOID)InterlockedExchange(&Context->AnyLastDiscReason,
+                                                          (LONG)dReason);
+                            } else if (evCode == 0xffu) {
+                                ULONG copyLen = completion->Length < sizeof(Context->LastVendorEvt)
+                                                    ? completion->Length
+                                                    : sizeof(Context->LastVendorEvt);
+                                RtlCopyMemory(Context->LastVendorEvt, payload, copyLen);
+                                Context->LastVendorEvtLen = copyLen;
+                                (VOID)InterlockedIncrement(&Context->VendorEvtCount);
+                            } else if (evCode == 0x13u) {
+                                ULONG copyLen = completion->Length < sizeof(Context->LastNocp)
+                                                    ? completion->Length
+                                                    : sizeof(Context->LastNocp);
+                                RtlCopyMemory(Context->LastNocp, payload, copyLen);
+                                Context->LastNocpLen = copyLen;
+                                (VOID)InterlockedIncrement(&Context->NocpCount);
+                            }
+                        }
+
+                        int scoEv = AppleBcmBtHciSnoopScoEvent(
+                            payload, completion->Length, &Context->ScoLink);
+                        if (scoEv != 0) {
+                            if (scoEv > 0 && Context->ScoLink.Active) {
+                                AppleBcmBtScoApplyHostConfig(
+                                    &Context->ScoLink, &Context->ScoHostConfig);
+                            } else if (scoEv < 0) {
+                                if (completion->Length >= 6u &&
+                                    payload[0] == APPLE_BCM_BT_HCI_EVT_DISCONN_COMPLETE) {
+                                    ULONG dHandle =
+                                        ((ULONG)payload[3] | ((ULONG)payload[4] << 8)) & 0x0fffu;
+                                    ULONG dReason = (ULONG)payload[5];
+                                    (VOID)InterlockedIncrement(&Context->ScoDiscCount);
+                                    (VOID)InterlockedExchange(&Context->ScoLastDiscHandle,
+                                                              (LONG)dHandle);
+                                    (VOID)InterlockedExchange(&Context->ScoLastDiscReason,
+                                                              (LONG)dReason);
+                                }
+                                /* Discard any pre-disconnect SCO_D2H frames
+                                 * still buffered in ScoRxRing so they cannot
+                                 * be processed after the link closes. */
+                                Context->ScoRxTail = Context->ScoRxHead;
+                            }
+                            scoLinkSnap = Context->ScoLink;
+                            scoEventPending = scoEv;
+                        }
                         AppleBcmBtNoteEventPublished(
                             Context, payload, completion->Length,
                             (UCHAR)config->RingId, completion->Flags);
@@ -4050,50 +4300,39 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 
             case 4:
                 /*
-                 * SCO D2H event ring. THESE FRAMES ARE SCO AUDIO, NOT HCI
-                 * EVENTS, AND WINDOWS HAS NOWHERE TO PUT THEM.
-                 *
-                 * bcm4377_handle_completion dispatches each D2H ring with an
-                 * explicit packet type (hci_bcm4377.c:783-798):
-                 *
-                 *     HCI_D2H -> HCI_EVENT_PKT
-                 *     SCO_D2H -> HCI_SCODATA_PKT     <-- this ring
-                 *     ACL_D2H -> HCI_ACLDATA_PKT
-                 *
-                 * Until 0.21.0.0 this branch enqueued ring 4's completion
-                 * footer into the EVENT queue as HciPacketEvent, i.e. it
-                 * handed SCO audio to BthPort labelled as HCI events, with no
-                 * ring-id check and no validation of any kind. That is a
-                 * mis-routing, not merely a missing check: no amount of
-                 * validation makes an SCO frame an event.
-                 *
-                 * BTHX cannot carry SCO at all. BTHX_HCI_PACKET_TYPE has
-                 * exactly three values -- Command, ACL, Event -- so there is
-                 * no legitimate destination for an inbound SCO frame on this
-                 * interface, and bthmini's four SCO entry points are
-                 * STATUS_NOT_IMPLEMENTED stubs besides. The correct action is
-                 * to drop it and SAY SO.
-                 *
-                 * It is counted rather than ignored because whether this ring
-                 * ever carries anything on this part has never been measured.
-                 * This driver declares ScoSupportHCIBypass with one channel
-                 * (0.11.0.0, to pass bthmini's capability gate), so the SCO
-                 * rings are created and credited for the whole session; if
-                 * ScoInboundFrames is ever nonzero, the declaration is drawing
-                 * real traffic that Windows cannot consume and the SCO rings
-                 * should stop being created at all.
-                 *
-                 * The credit is still returned, exactly as the reference
-                 * returns it on every path including its error paths
-                 * (hci_bcm4377.c:693-699).
+                 * SCO D2H event ring (HCI_SCODATA_PKT). Route valid frames into
+                 * the bounded ScoRxRing for AppleBcmBtHfpAcxOnScoRx() outside
+                 * InterruptLock; return D2H ring credit unconditionally.
                  */
                 (VOID)InterlockedIncrement(&Context->ScoInboundFrames);
-                (VOID)InterlockedIncrement(&Context->ScoInboundDropped);
-                AppleBcmBtTraceInboundEvent(
-                    Context, completion->Flags, Source,
-                    AppleBcmBtFrameKindMalformed,
-                    APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
-                    (USHORT)completion->Length, 0, 0xffffu);
+                if (Context->HfpState != NULL &&
+                    completion->RingId == AppleBcmBtScoD2H &&
+                    (completion->Flags & APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) == 0 &&
+                    completion->Length >= APPLE_BCM_BT_SCO_HDR_SIZE &&
+                    completion->Length <= config->FooterSize &&
+                    completion->Length <= APPLE_BCM_BT_SCO_FOOTER_SIZE) {
+                    ULONG nextHead =
+                        (Context->ScoRxHead + 1u) &
+                        (APPLE_BCM_BT_SCO_RX_RING_DEPTH - 1u);
+                    if (nextHead != Context->ScoRxTail) {
+                        APPLE_BCM_BT_SCO_RX_FRAME *slot =
+                            &Context->ScoRxRing[Context->ScoRxHead];
+                        ULONG sampleLen = completion->Length < sizeof(Context->ScoLastRxSample)
+                                              ? completion->Length
+                                              : sizeof(Context->ScoLastRxSample);
+                        slot->Length = (uint16_t)completion->Length;
+                        RtlCopyMemory(slot->Data, payload, completion->Length);
+                        RtlCopyMemory(Context->ScoLastRxSample, payload, sampleLen);
+                        Context->ScoLastRxSampleLen = sampleLen;
+                        (VOID)InterlockedExchange(&Context->ScoLastRxLen,
+                                                  (LONG)completion->Length);
+                        Context->ScoRxHead = nextHead;
+                    } else {
+                        (VOID)InterlockedIncrement(&Context->ScoInboundDropped);
+                    }
+                } else {
+                    (VOID)InterlockedIncrement(&Context->ScoInboundDropped);
+                }
                 (VOID)InterlockedExchange(&Context->RuntimeDirty, 1);
                 AppleBcmBtCreditD2hRing(Context, state, completion->RingId);
                 break;
@@ -4131,6 +4370,32 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
      * instead of completing one request per completion entry.
      */
     AppleBcmBtServiceInboundQueues(Context);
+
+    if (scoEventPending != 0 && Context->HfpState != NULL) {
+        AppleBcmBtHfpAcxOnScoLinkEvent(Context, &scoLinkSnap, scoEventPending);
+    }
+
+    /* Dispatch queued inbound SCO audio packets OUTSIDE InterruptLock. */
+    if (Context->HfpState != NULL) {
+        for (;;) {
+            APPLE_BCM_BT_SCO_RX_FRAME frame;
+            BOOLEAN haveSco = FALSE;
+
+            WdfSpinLockAcquire(Context->InterruptLock);
+            if (Context->ScoRxTail != Context->ScoRxHead) {
+                frame = Context->ScoRxRing[Context->ScoRxTail];
+                Context->ScoRxTail =
+                    (Context->ScoRxTail + 1u) &
+                    (APPLE_BCM_BT_SCO_RX_RING_DEPTH - 1u);
+                haveSco = TRUE;
+            }
+            WdfSpinLockRelease(Context->InterruptLock);
+
+            if (!haveSco)
+                break;
+            AppleBcmBtHfpAcxOnScoRx(Context, frame.Data, frame.Length);
+        }
+    }
 }
 
 BOOLEAN
@@ -5048,6 +5313,28 @@ AppleBcmBtRunHciInit(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         BT_LOG(DPFLTR_WARNING_LEVEL,
               "stage=hci-bdaddr Read BD_ADDR did not answer cleanly (0x%x, "
               "len=%lu); continuing\n", status, eventLength);
+    }
+
+    /* Configure Broadcom SCO routing over HCI/PCIe rings (non-fatal). */
+    InterlockedExchange(&Context->ScoRoutingConfigured, 0);
+    if (Context->PhysicalDevice) {
+        uint8_t scoCmd[8];
+        size_t scoCmdLen = AppleBcmBtBuildWriteScoPcmIntParamCommand(
+            scoCmd, sizeof(scoCmd), APPLE_BCM_BT_SCO_ROUTING_HCI);
+        if (scoCmdLen > 0) {
+            NTSTATUS scoStatus = AppleBcmBtSendHciCommand(
+                Context, scoCmd, (ULONG)scoCmdLen, event, &eventLength, TRUE);
+            if (NT_SUCCESS(scoStatus) && eventLength >= 6 &&
+                event[0] == 0x0e && event[5] == 0x00) {
+                InterlockedExchange(&Context->ScoRoutingConfigured, 1);
+                BT_LOG(DPFLTR_INFO_LEVEL, "%s",
+                       "stage=hci-sco-routing 0xFC1C SCO_Routing=HCI OK\n");
+            } else {
+                BT_LOG(DPFLTR_WARNING_LEVEL,
+                       "stage=hci-sco-routing 0xFC1C status=0x%x hci=0x%02x\n",
+                       scoStatus, eventLength >= 6 ? event[5] : 0xffu);
+            }
+        }
     }
 
     return STATUS_SUCCESS;
@@ -5984,6 +6271,9 @@ AppleBcmBtResetRetainedRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     Context->CommandSentQpc = 0;
     Context->PendingEventLength = 0;
     RtlZeroMemory(Context->HostCommands, sizeof(Context->HostCommands));
+    RtlZeroMemory(&Context->ScoLink, sizeof(Context->ScoLink));
+    RtlZeroMemory(&Context->ScoHostConfig, sizeof(Context->ScoHostConfig));
+    Context->ScoRxTail = Context->ScoRxHead;
     KeClearEvent(&Context->ControlAckEvent);
     KeClearEvent(&Context->CommandEvent);
     WdfSpinLockRelease(Context->InterruptLock);
@@ -6275,6 +6565,7 @@ AppleBcmBtStartInterruptDependentPhase(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                 0);
     AppleBcmBtPersistTelemetry(Context);
     AppleBcmBtStartBthxIo(Context);
+    AppleBcmBtHfpAcxStart(Context);
     return STATUS_SUCCESS;
 
 FailAfterDart:
@@ -6318,6 +6609,7 @@ AppleBcmBtEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                     AppleBcmBtStartBthxIo(context);
                     if (context->PollIntervalMs != 0)
                         AppleBcmBtStartPollTimer(context);
+                    AppleBcmBtHfpAcxStart(context);
                     BT_LOG(DPFLTR_INFO_LEVEL,
                            "stage=d0-reentry resumed live BCM4388 BT transport "
                            "(rti=%lu)\n",
@@ -6404,6 +6696,11 @@ AppleBcmBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     BT_LOG(DPFLTR_INFO_LEVEL, "stage=d0-exit target=%d closing BAR gate\n",
            (int)TargetState);
     context->TransportReady = FALSE;
+    InterlockedExchange(&context->ScoRoutingConfigured, 0);
+    if (TargetState == WdfPowerDeviceD3Final)
+        AppleBcmBtHfpAcxStop(context);
+    else
+        AppleBcmBtHfpAcxSuspend(context);
     InterlockedExchange(&context->PollStopping, 1);
     if (context->PollTimer != NULL)
         (VOID)WdfTimerStop(context->PollTimer, TRUE);
@@ -6917,11 +7214,15 @@ NTSTATUS
 DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    WDFDRIVER driver = NULL;
     NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&config, AppleBcmBtEvtDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath,
-                             WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+                             WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmBtHfpAcxDriverInit(driver);
     if (!NT_SUCCESS(status))
         return status;
     /*
@@ -7183,6 +7484,12 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WdfDeviceInitSetReleaseHardwareOrderOnFailure(
         DeviceInit, WdfReleaseHardwareOrderOnFailureAfterDescendants);
 
+    status = AppleBcmBtHfpAcxDeviceInit(DeviceInit);
+    if (!NT_SUCCESS(status)) {
+        AppleBcmBtRecordAddDeviceStep(AppleBcmBtAddStepDeviceCreate, status);
+        return status;
+    }
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
         &attributes, APPLE_BCM_BT_DEVICE_CONTEXT);
     attributes.EvtCleanupCallback = AppleBcmBtEvtDeviceCleanup;
@@ -7290,6 +7597,14 @@ AppleBcmBtEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     AppleBcmBtCreatePollTimer(context, device);
+    status = AppleBcmBtHfpAcxDeviceCreate(context);
+    if (!NT_SUCCESS(status)) {
+        BT_LOG(DPFLTR_WARNING_LEVEL,
+               "stage=device-add HFP ACX device init failed: 0x%x "
+               "(Bluetooth radio continues without HFP audio)\n",
+               status);
+        status = STATUS_SUCCESS;
+    }
     AppleBcmBtRecordAddDeviceStep(AppleBcmBtAddStepComplete, status);
     return status;
 }
@@ -7346,6 +7661,8 @@ AppleBcmBtEvtReleaseHardware(WDFDEVICE Device,
      * only ever reproduces on the machine that cannot be debugged.
      */
     context->TransportReady = FALSE;
+    InterlockedExchange(&context->ScoRoutingConfigured, 0);
+    AppleBcmBtHfpAcxStop(context);
     InterlockedExchange(&context->PollStopping, 1);
     if (context->DisplayStateHandle != NULL) {
         PoUnregisterPowerSettingCallback(context->DisplayStateHandle);
@@ -7390,6 +7707,7 @@ AppleBcmBtEvtDeviceCleanup(WDFOBJECT Object)
     /* ReleaseHardware revoked the host window before retaining this memory.
      * Object cleanup has no hardware resources, so it only retracts the DART
      * mapping and closes the provider client. */
+    AppleBcmBtHfpAcxCleanup(context);
     AppleBcmBtReleaseDartResources(context);
     context->WarmTransportRetained = FALSE;
 }
@@ -7756,6 +8074,10 @@ AppleBcmBtServiceBthx(WDFQUEUE Queue, WDFREQUEST Request,
              * "which command" on its own.
              */
             if (AppleBcmBtHciCommandOpcode(hci->Data, hci->DataLen, &opcode)) {
+                /* BthPort's HCI_Reset clears volatile baseband routing, so
+                 * re-apply Broadcom 0xFC1C before the next SCO open. */
+                if (opcode == 0x0c03u)
+                    InterlockedExchange(&context->ScoRoutingConfigured, 0);
                 /* The host-originated SUBSET. HciCommandsWritten counts every
                  * command placed on the ring, including this driver's own, so
                  * that it and HciCommandsCompleted describe one population. */
@@ -7773,16 +8095,61 @@ AppleBcmBtServiceBthx(WDFQUEUE Queue, WDFREQUEST Request,
             AppleBcmBtNoteHostCommandSent(context, opcode);
             AppleBcmBtNoteLeScanCommand(context, opcode, hci->Data,
                                         hci->DataLen);
-            /*
-             * A host command is ALWAYS worth re-persisting. Until 0.24.0.0
-             * only inbound DELIVERY raised the dirty flag, so a click whose
-             * command was written but never answered -- the exact history the
-             * Add-a-device investigation needs to see -- left the record
-             * stale until unrelated traffic happened to dirty it.
-             */
-            (VOID)InterlockedExchange(&context->RuntimeDirty, 1);
-            status = AppleBcmBtSendHciCommand(context, hci->Data, hci->DataLen,
-                                              NULL, NULL, FALSE);
+            {
+                const UCHAR *cmdToSend = hci->Data;
+                UCHAR cmdCopy[72];
+
+                if (opcode == 0x0406u && hci->DataLen >= 6u) {
+                    ULONG dHandle =
+                        ((ULONG)hci->Data[3] | ((ULONG)hci->Data[4] << 8)) & 0x0fffu;
+                    ULONG dReason = (ULONG)hci->Data[5];
+                    (VOID)InterlockedIncrement(&context->HostDiscCount);
+                    (VOID)InterlockedExchange(&context->HostLastDiscHandle,
+                                              (LONG)dHandle);
+                    (VOID)InterlockedExchange(&context->HostLastDiscReason,
+                                              (LONG)dReason);
+                }
+
+                if (opcode == APPLE_BCM_BT_HCI_OP_SETUP_SYNC_CONN ||
+                    opcode == APPLE_BCM_BT_HCI_OP_ACCEPT_SYNC_CONN ||
+                    opcode == APPLE_BCM_BT_HCI_OP_ENHANCED_SETUP_SYNC_CONN ||
+                    opcode == APPLE_BCM_BT_HCI_OP_ENHANCED_ACCEPT_SYNC_CONN) {
+                    ULONG copyLen = hci->DataLen < sizeof(context->ScoLast043d)
+                                        ? hci->DataLen
+                                        : sizeof(context->ScoLast043d);
+
+                    /* BCM4388 PCIe carries SCO on the HCI/PCIe SCO rings (Data_Path=0x00),
+                     * not an external I2S/PCM bus (0x01) that Windows BthPort defaults to
+                     * under ScoSupportHCIBypass. Always rewrite Input/Output_Data_Path to
+                     * 0x00 (HCI) on a local copy of 0x043D / 0x043E before sending. */
+                    if ((opcode == APPLE_BCM_BT_HCI_OP_ENHANCED_SETUP_SYNC_CONN ||
+                         opcode == APPLE_BCM_BT_HCI_OP_ENHANCED_ACCEPT_SYNC_CONN) &&
+                        hci->DataLen <= sizeof(cmdCopy)) {
+                        RtlCopyMemory(cmdCopy, hci->Data, hci->DataLen);
+                        (void)AppleBcmBtHciPatchScoSetupDataPath(cmdCopy,
+                                                                 hci->DataLen);
+                        cmdToSend = cmdCopy;
+                    }
+
+                    WdfSpinLockAcquire(context->InterruptLock);
+                    RtlCopyMemory(context->ScoLast043d, cmdToSend, copyLen);
+                    context->ScoLast043dLen = copyLen;
+                    (VOID)InterlockedIncrement(&context->Sco043dCount);
+                    (void)AppleBcmBtHciSnoopScoSetupCommand(
+                        cmdToSend, hci->DataLen, &context->ScoHostConfig);
+                    WdfSpinLockRelease(context->InterruptLock);
+                }
+                /*
+                 * A host command is ALWAYS worth re-persisting. Until 0.24.0.0
+                 * only inbound DELIVERY raised the dirty flag, so a click whose
+                 * command was written but never answered -- the exact history the
+                 * Add-a-device investigation needs to see -- left the record
+                 * stale until unrelated traffic happened to dirty it.
+                 */
+                (VOID)InterlockedExchange(&context->RuntimeDirty, 1);
+                status = AppleBcmBtSendHciCommand(context, cmdToSend, hci->DataLen,
+                                                  NULL, NULL, FALSE);
+            }
             if (!NT_SUCCESS(status)) {
                 BT_LOG(DPFLTR_ERROR_LEVEL,
                       "stage=hci-write opcode=0x%04x status=0x%x transport "
