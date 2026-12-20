@@ -3314,8 +3314,8 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
                  Port->PeerVendorId, Port->PeerDeviceId, Port->PeerUsb4Version,
                  Port->PeerMaxPort, Port->PeerUpLanePort, Port->LinkSpeedGbps, Port->LinkWidth);
 
-        /* Attempt dual-lane bonding (20G -> 40G) once if supported and currently single-lane */
-        if (!Port->BondAttempted && !Port->LinkBonded && ((cs0 >> 20) & 0x3Fu) >= 2u) {
+        /* Attempt dual-lane bonding (20G -> 40G) once on USB4 peers if supported and currently single-lane */
+        if (peerIsUsb4 && !Port->BondAttempted && !Port->LinkBonded && ((cs0 >> 20) & 0x3Fu) >= 2u) {
             Port->BondAttempted = TRUE;
             uint16_t peerLaneCap = 0;
             if (NT_SUCCESS(Usb4FindPortCap(Port, peerRoute, Port->PeerUpLanePort, ADP_CAP_LANE, &peerLaneCap))) {
@@ -4216,7 +4216,8 @@ VOID AppleUsb4EvtIoDeviceControl(
             st = WdfRequestRetrieveOutputBuffer(Request, sizeof(*resp), (PVOID *)&resp, NULL);
         }
         if (NT_SUCCESS(st)) {
-            if (req->PortIndex >= APPLE_USB4_MAX_PORTS || !ctx->Ports[req->PortIndex].Present) {
+            APPLE_USB4_CFG_REQUEST localReq = *req;
+            if (localReq.PortIndex >= APPLE_USB4_MAX_PORTS || !ctx->Ports[localReq.PortIndex].Present) {
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 RtlZeroMemory(resp, sizeof(*resp));
@@ -4224,12 +4225,12 @@ VOID AppleUsb4EvtIoDeviceControl(
                 if (ctx->Stopping) {
                     st = STATUS_DEVICE_NOT_READY; /* README U5 */
                 } else if (IoControlCode == IOCTL_APPLE_USB4_CFG_READ) {
-                    st = Usb4CfgRead32(&ctx->Ports[req->PortIndex], req->Route,
-                                       req->Space, req->AdapterPort, req->Offset, &resp->Value);
+                    st = Usb4CfgRead32(&ctx->Ports[localReq.PortIndex], localReq.Route,
+                                       localReq.Space, localReq.AdapterPort, localReq.Offset, &resp->Value);
                 } else {
-                    st = Usb4CfgWrite32(&ctx->Ports[req->PortIndex], req->Route,
-                                        req->Space, req->AdapterPort, req->Offset, req->Value);
-                    resp->Value = req->Value;
+                    st = Usb4CfgWrite32(&ctx->Ports[localReq.PortIndex], localReq.Route,
+                                        localReq.Space, localReq.AdapterPort, localReq.Offset, localReq.Value);
+                    resp->Value = localReq.Value;
                 }
                 WdfWaitLockRelease(ctx->Lock);
                 resp->Status = (uint32_t)st;
