@@ -173,6 +173,7 @@ typedef struct _APPLE_USB4_PORT_STATE {
 
     uint32_t        PeerPresent;
     uint32_t        PeerIsXDomain;
+    BOOLEAN         BondAttempted;
     uint16_t        PeerVendorId;
     uint16_t        PeerDeviceId;
     uint8_t         PeerMaxPort;

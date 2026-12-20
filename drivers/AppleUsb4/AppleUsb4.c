@@ -3216,6 +3216,7 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
         Port->PeerPresent = 0;
         Port->PeerIsXDomain = 0;
         Port->PeerEnumerated = FALSE;
+        Port->BondAttempted = FALSE;
         return;
     }
     if (Port->State < APPLE_USB4_STATE_LINK_UP) {
@@ -3252,11 +3253,23 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
     /* Probe & enumerate downstream router once per link-up; avoid re-running
      * router_configure + 63-adapter scans on every 200 ms poll tick. */
     uint64_t peerRoute = (uint64_t)Port->HostLanePort;
+    BOOLEAN needUsb3Tunnel = (!Port->ProxyUsb4Only && Port->HostUsb3Port != 0 &&
+                              Port->PeerUsb3UpPort != 0 && !Port->Usb3TunnelActive);
+    BOOLEAN needPcieTunnel = (Port->HostPciePort != 0 && Port->PeerPcieUpPort != 0 &&
+                              !Port->PcieTunnelActive);
+    if (Port->PeerEnumerated && !needUsb3Tunnel && !needPcieTunnel) {
+        return;
+    }
+
     if (!Port->PeerEnumerated) {
         uint32_t peerCs[7];
         RtlZeroMemory(peerCs, sizeof(peerCs));
         NTSTATUS st = Usb4CfgRead(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 0, 7u, peerCs);
         if (!NT_SUCCESS(st)) {
+            if (Port->PeerVendorId != 0) {
+                /* Already identified as a downstream router (e.g. transient retrain timeout). */
+                return;
+            }
             /* Link is up at CL0, but downstream did not answer router config reads -> XDomain peer (another host) */
             Port->PeerPresent = 1u;
             Port->PeerIsXDomain = 1u;
@@ -3278,24 +3291,32 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
         Port->PeerUpLanePort = (uint8_t)((peerCs[1] >> 8) & 0x3Fu);
         Port->PeerMaxPort = (uint8_t)((peerCs[1] >> 14) & 0x3Fu);
         Port->PeerUsb4Version = (uint8_t)((peerCs[4] >> 24) & 0xFFu);
+        BOOLEAN peerIsUsb4 = ((Port->PeerUsb4Version >> 5) >= 1u);
         (void)Usb4CfgRead(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 7u, 4u, Port->PeerUuid);
 
-        /* Enumerate downstream router (ROUTER_CS_1..CS_4: route, depth=1, enabled=1, cmuv, delay) */
+        /* Enumerate downstream router (ROUTER_CS_1..CS_4: route, depth=1, enabled=1, cmuv/delay) */
         uint32_t peerEnum[4];
         peerEnum[0] = (peerCs[1] & ~(0x7u << 20)) | (1u << 20); /* depth = 1 */
         peerEnum[1] = (uint32_t)(peerRoute & 0xFFFFFFFFULL);
         peerEnum[2] = (uint32_t)((peerRoute >> 32) & 0x7FFFFFFFULL) | 0x80000000u;
-        uint32_t peerCmuv = ((Port->PeerUsb4Version >> 5) >= 2u) ? 0x20u : 0x10u;
-        peerEnum[3] = (peerCs[4] & 0xFFFF0000u) | (peerCmuv << 8) | 0xFFu;
+        if (peerIsUsb4) {
+            uint32_t peerCmuv = ((Port->PeerUsb4Version >> 5) >= 2u) ? 0x20u : 0x10u;
+            peerEnum[3] = (peerCs[4] & 0xFFFF0000u) | (peerCmuv << 8) | 0xFFu;
+        } else {
+            /* TBT3 (e.g. Titan Ridge v0x10): preserve upper bytes and set plug delay. */
+            peerEnum[3] = (peerCs[4] & 0xFFFFFF00u) | 0xFFu;
+        }
         (void)Usb4CfgWrite(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 1u, 4u, peerEnum);
 
         USB4_LOG(DPFLTR_INFO_LEVEL,
-                 "port%u: downstream USB4 router %04x:%04x v0x%02x maxPort=%u upPort=%u (%u Gbps x%u)\n",
-                 Port->PortIndex, Port->PeerVendorId, Port->PeerDeviceId, Port->PeerUsb4Version,
+                 "port%u: downstream %s router %04x:%04x v0x%02x maxPort=%u upPort=%u (%u Gbps x%u)\n",
+                 Port->PortIndex, peerIsUsb4 ? "USB4" : "TBT3",
+                 Port->PeerVendorId, Port->PeerDeviceId, Port->PeerUsb4Version,
                  Port->PeerMaxPort, Port->PeerUpLanePort, Port->LinkSpeedGbps, Port->LinkWidth);
 
-        /* Attempt dual-lane bonding (20G -> 40G) if supported and currently single-lane */
-        if (!Port->LinkBonded && ((cs0 >> 20) & 0x3Fu) >= 2u) {
+        /* Attempt dual-lane bonding (20G -> 40G) once if supported and currently single-lane */
+        if (!Port->BondAttempted && !Port->LinkBonded && ((cs0 >> 20) & 0x3Fu) >= 2u) {
+            Port->BondAttempted = TRUE;
             uint16_t peerLaneCap = 0;
             if (NT_SUCCESS(Usb4FindPortCap(Port, peerRoute, Port->PeerUpLanePort, ADP_CAP_LANE, &peerLaneCap))) {
                 uint32_t peerLcs1 = 0;
@@ -3323,30 +3344,34 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
             }
         }
 
-        /* Configure downstream router (CM_UV / CV / RR) */
-        struct ntasi_usb4_router_ops rops;
-        rops.read32 = RouterCoreRead32;
-        rops.write32 = RouterCoreWrite32;
-        rops.poll32 = RouterCorePoll32;
-        (void)ntasi_usb4_router_configure(&rops, Port, peerRoute, 1);
+        /* Configure downstream router (CM_UV / CV / RR are USB4 v1.0+ only) */
+        if (peerIsUsb4) {
+            struct ntasi_usb4_router_ops rops;
+            rops.read32 = RouterCoreRead32;
+            rops.write32 = RouterCoreWrite32;
+            rops.poll32 = RouterCorePoll32;
+            (void)ntasi_usb4_router_configure(&rops, Port, peerRoute, 1);
+        }
 
         /* Scan downstream router adapters for USB3 Upstream and PCIe Upstream */
-        Port->PeerUsb3UpPort = 0;
-        Port->PeerPcieUpPort = 0;
-        for (uint8_t ap = 1; ap <= Port->PeerMaxPort && ap < 64u; ap++) {
-            uint32_t adpType = 0;
-            NTSTATUS adpSt = Usb4CfgRead32(Port, peerRoute, NTASI_USB4_CFG_PORT, ap, ADP_CS_2, &adpType);
-            if (!NT_SUCCESS(adpSt)) {
-                if (adpSt == STATUS_IO_TIMEOUT || adpSt == STATUS_DEVICE_NOT_READY) {
-                    return; /* Link dropped mid-scan; do not stall on remaining adapters */
+        if (Port->PeerUsb3UpPort == 0 && Port->PeerPcieUpPort == 0) {
+            for (uint8_t ap = 1; ap <= Port->PeerMaxPort && ap < 64u; ap++) {
+                uint32_t adpType = 0;
+                NTSTATUS adpSt = Usb4CfgRead32(Port, peerRoute, NTASI_USB4_CFG_PORT, ap, ADP_CS_2, &adpType);
+                if (!NT_SUCCESS(adpSt)) {
+                    if (adpSt == STATUS_IO_TIMEOUT || adpSt == STATUS_DEVICE_NOT_READY) {
+                        Port->PeerUsb3UpPort = 0;
+                        Port->PeerPcieUpPort = 0;
+                        return; /* Link dropped mid-scan; do not stall on remaining adapters */
+                    }
+                    continue;
                 }
-                continue;
-            }
-            adpType &= 0xFFFFFFu;
-            if (adpType == TB_TYPE_USB3_UP && Port->PeerUsb3UpPort == 0) {
-                Port->PeerUsb3UpPort = ap;
-            } else if (adpType == TB_TYPE_PCIE_UP && Port->PeerPcieUpPort == 0) {
-                Port->PeerPcieUpPort = ap;
+                adpType &= 0xFFFFFFu;
+                if (adpType == TB_TYPE_USB3_UP && Port->PeerUsb3UpPort == 0) {
+                    Port->PeerUsb3UpPort = ap;
+                } else if (adpType == TB_TYPE_PCIE_UP && Port->PeerPcieUpPort == 0) {
+                    Port->PeerPcieUpPort = ap;
+                }
             }
         }
         Port->PeerEnumerated = TRUE;
@@ -3486,6 +3511,11 @@ static void AcioStopPort(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_PORT_STATE 
     Port->PeerPresent = 0;
     Port->PeerIsXDomain = 0;
     Port->PeerEnumerated = FALSE;
+    Port->BondAttempted = FALSE;
+    Port->PeerVendorId = 0;
+    Port->PeerDeviceId = 0;
+    Port->PeerUsb3UpPort = 0;
+    Port->PeerPcieUpPort = 0;
     Port->PendingXDomainTlw = 0;
     Port->PendingXDomainTls = 0;
     Port->XDomainProbeSent = FALSE;
