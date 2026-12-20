@@ -2409,14 +2409,15 @@ static void Usb4HandleUnsolicitedRx(PAPPLE_USB4_PORT_STATE Port, uint8_t Pdf, co
  * USB4 Configuration Channel Transactions (using AppleUsb4RouterCore.c)
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS Usb4CfgRead(
+static NTSTATUS Usb4CfgReadEx(
     PAPPLE_USB4_PORT_STATE Port,
     uint64_t Route,
     uint8_t Space,
     uint8_t AdapterPort,
     uint16_t Offset,
     uint8_t WordCount,
-    uint32_t *OutWords
+    uint32_t *OutWords,
+    uint8_t *OutResponsePort
 )
 {
     if (!Port->NhiActive || WordCount == 0 || WordCount > 16u) {
@@ -2478,6 +2479,9 @@ static NTSTATUS Usb4CfgRead(
             rspAddr.space == addr.space &&
             rspAddr.sequence == addr.sequence &&
             gotWords == WordCount) {
+            if (OutResponsePort != NULL) {
+                *OutResponsePort = rspAddr.port;
+            }
             return STATUS_SUCCESS;
         }
         /* Record rejected packet diagnostics in HostUuid when host router not yet identified */
@@ -2489,6 +2493,19 @@ static NTSTATUS Usb4CfgRead(
         }
     }
     return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS Usb4CfgRead(
+    PAPPLE_USB4_PORT_STATE Port,
+    uint64_t Route,
+    uint8_t Space,
+    uint8_t AdapterPort,
+    uint16_t Offset,
+    uint8_t WordCount,
+    uint32_t *OutWords
+)
+{
+    return Usb4CfgReadEx(Port, Route, Space, AdapterPort, Offset, WordCount, OutWords, NULL);
 }
 
 static NTSTATUS Usb4CfgWrite(
@@ -3263,8 +3280,9 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
 
     if (!Port->PeerEnumerated) {
         uint32_t peerCs[7];
+        uint8_t peerUpPort = 0;
         RtlZeroMemory(peerCs, sizeof(peerCs));
-        NTSTATUS st = Usb4CfgRead(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 0, 7u, peerCs);
+        NTSTATUS st = Usb4CfgReadEx(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 0, 7u, peerCs, &peerUpPort);
         if (!NT_SUCCESS(st)) {
             if (Port->PeerVendorId != 0) {
                 /* Already identified as a downstream router (e.g. transient retrain timeout). */
@@ -3288,15 +3306,16 @@ static void Usb4ProbeLinkAndTunnels(PAPPLE_USB4_DEVICE_CONTEXT Ctx, PAPPLE_USB4_
         Port->PeerIsXDomain = 0u;
         Port->PeerVendorId = (uint16_t)(peerCs[0] & 0xFFFFu);
         Port->PeerDeviceId = (uint16_t)(peerCs[0] >> 16);
-        Port->PeerUpLanePort = (uint8_t)((peerCs[1] >> 8) & 0x3Fu);
+        Port->PeerUpLanePort = (peerUpPort != 0) ? peerUpPort : (uint8_t)((peerCs[1] >> 8) & 0x3Fu);
         Port->PeerMaxPort = (uint8_t)((peerCs[1] >> 14) & 0x3Fu);
         Port->PeerUsb4Version = (uint8_t)((peerCs[4] >> 24) & 0xFFu);
         BOOLEAN peerIsUsb4 = ((Port->PeerUsb4Version >> 5) >= 1u);
         (void)Usb4CfgRead(Port, peerRoute, NTASI_USB4_CFG_SWITCH, 0, 7u, 4u, Port->PeerUuid);
 
-        /* Enumerate downstream router (ROUTER_CS_1..CS_4: route, depth=1, enabled=1, cmuv/delay) */
+        /* Enumerate downstream router (ROUTER_CS_1..CS_4: up_port, route, depth=1, enabled=1, cmuv/delay) */
         uint32_t peerEnum[4];
-        peerEnum[0] = (peerCs[1] & ~(0x7u << 20)) | (1u << 20); /* depth = 1 */
+        peerEnum[0] = (peerCs[1] & ~((0x3Fu << 8) | (0x7u << 20))) |
+                      (((uint32_t)Port->PeerUpLanePort & 0x3Fu) << 8) | (1u << 20);
         peerEnum[1] = (uint32_t)(peerRoute & 0xFFFFFFFFULL);
         peerEnum[2] = (uint32_t)((peerRoute >> 32) & 0x7FFFFFFFULL) | 0x80000000u;
         if (peerIsUsb4) {
