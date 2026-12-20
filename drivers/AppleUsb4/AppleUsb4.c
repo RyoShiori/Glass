@@ -485,6 +485,7 @@ typedef struct _TBIP_FRAME_HEADER {
 #define APPLE_CABLE_20_GBPS         (1u << 4)
 #define APPLE_CABLE_LEGACY          (1u << 9)
 #define APPLE_CABLE_TBT2_3          (1u << 10)
+#define APPLE_CABLE_GEN4            (1u << 11)
 
 /* USB4 Config Space Registers */
 #define ADP_CS_1                    0x01u
@@ -505,6 +506,8 @@ typedef struct _TBIP_FRAME_HEADER {
 
 #define LANE_ADP_CS_0               0x00u
 #define LANE_ADP_CS_1               0x01u
+#define LANE_CS0_SUP_SPEED_SHIFT    16u
+#define LANE_CS0_SUP_SPEED_GEN4     0x2u
 #define LANE_CS1_TARGET_WIDTH_DUAL  (3u << 4)
 #define LANE_CS1_TARGET_WIDTH_MASK  (3u << 4)
 #define LANE_CS1_LB                 (1u << 15)
@@ -3779,6 +3782,22 @@ static NTSTATUS AcioStartPort(
         }
     }
 
+    /* Probe host Gen4 support before passing the Gen4 cable bit (router takes Gen4 alone, no 20G bit). */
+    if ((CableInfo & APPLE_CABLE_GEN4) != 0u) {
+        uint32_t hostLaneCs0 = 0u;
+        BOOLEAN hostGen4 = FALSE;
+        if (Port->HostLanePort != 0u && Port->HostLaneCap != 0u &&
+            NT_SUCCESS(Usb4CfgRead32(Port, 0, NTASI_USB4_CFG_PORT, Port->HostLanePort,
+                                     (uint16_t)(Port->HostLaneCap + LANE_ADP_CS_0), &hostLaneCs0))) {
+            hostGen4 = ((((hostLaneCs0 >> LANE_CS0_SUP_SPEED_SHIFT) & 0xFu) &
+                         LANE_CS0_SUP_SPEED_GEN4) != 0u);
+        }
+        if (!hostGen4) {
+            CableInfo = (CableInfo & ~APPLE_CABLE_GEN4) | APPLE_CABLE_20_GBPS;
+            Port->CableInfo = CableInfo;
+        }
+    }
+
     /* Write Apple VSE cable_info to initiate USB4/TBT link training! */
     st = Usb4CfgWrite32(Port, 0, NTASI_USB4_CFG_SWITCH, 0,
                         (uint16_t)(vseApple + NTASI_USB4_APPLE_VSE_CABLE_INFO), CableInfo);
@@ -3841,7 +3860,9 @@ static uint32_t BuildCableInfoFromTypec(const APPLE_TYPEC_PORT_STATUS *Tp)
     if (Tp->TbtConn && !Tp->Usb4Conn) {
         info |= APPLE_CABLE_TBT2_3;
     }
-    if (Tp->CableSpeed >= 3u) {
+    if (Tp->CableSpeed >= 4u && !Tp->TbtConn) {
+        info |= APPLE_CABLE_GEN4;
+    } else if (Tp->CableSpeed >= 3u) {
         info |= APPLE_CABLE_20_GBPS;
     }
     return info;
