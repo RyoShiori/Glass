@@ -45,8 +45,10 @@ jobs:
           ! git grep -n -E '(/Users/[a-zA-Z0-9._-]+|/Volumes/Untitled|\.codex/worktrees)' -- ':!.github/workflows/host-tests.yml'
 
       # Every drivers/Apple*/tests/run-host-tests.sh, discovered by
-      # tests/run-platform-host-tests.sh; none excluded.
+      # tests/run-platform-host-tests.sh; none excluded, plus AuroraUasp.
       - name: Run all host test suites (${{ matrix.compiler }})
         env:
           CC: ${{ matrix.compiler }}
-        run: tools/driver test all
+        run: |
+          tools/driver test all
+          drivers/AuroraUasp/tests/run-host-tests.sh
