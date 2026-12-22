@@ -221,8 +221,11 @@ AppleBcmBtHciSnoopScoSetupCommand(const uint8_t *Command, size_t Length,
 
     if (opcode == APPLE_BCM_BT_HCI_OP_SETUP_SYNC_CONN ||
         opcode == APPLE_BCM_BT_HCI_OP_ACCEPT_SYNC_CONN) {
+        /* BT Core Spec Vol 4 Part E §7.1.26 / §7.1.27:
+         * 0x0428: 3B hdr + 2B handle + 4B txBW + 4B rxBW + 2B maxLat = Voice_Setting @ 15..16
+         * 0x0429: 3B hdr + 6B bdAddr + 4B txBW + 4B rxBW + 2B maxLat = Voice_Setting @ 19..20 */
         size_t voiceOff =
-            (opcode == APPLE_BCM_BT_HCI_OP_SETUP_SYNC_CONN) ? 13u : 17u;
+            (opcode == APPLE_BCM_BT_HCI_OP_SETUP_SYNC_CONN) ? 15u : 19u;
         uint16_t voice;
 
         if (Length < voiceOff + 2u)

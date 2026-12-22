@@ -402,11 +402,72 @@ TestPatchScoSetupDataPath(void)
     CHECK(otherCmd[53] == 0x01u && otherCmd[54] == 0x01u);
 }
 
+static void
+TestLegacySyncConnVoiceSetting(void)
+{
+    APPLE_BCM_BT_SCO_HOST_CONFIG cfg;
+    uint8_t cmd0428[20];
+    uint8_t cmd0429[24];
+
+    /* 0x0428 CVSD S1/S2: Max_Latency = 0x0007 (at 13..14), Voice_Setting = 0x0060 (at 15..16) */
+    memset(cmd0428, 0, sizeof(cmd0428));
+    cmd0428[0] = 0x28u;
+    cmd0428[1] = 0x04u;
+    cmd0428[2] = 17u;
+    cmd0428[13] = 0x07u;
+    cmd0428[14] = 0x00u;
+    cmd0428[15] = 0x60u;
+    cmd0428[16] = 0x00u;
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0428, sizeof(cmd0428), &cfg) == 1);
+    CHECK(cfg.Valid == 1u && cfg.HostPcm == 1u && cfg.HostRateHz == 8000u);
+
+    /* 0x0428 CVSD with Max_Latency = 0xFFFF must still decode Voice_Setting = 0x0060 */
+    cmd0428[13] = 0xffu;
+    cmd0428[14] = 0xffu;
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0428, sizeof(cmd0428), &cfg) == 1);
+    CHECK(cfg.Valid == 1u && cfg.HostPcm == 1u && cfg.HostRateHz == 8000u);
+
+    /* 0x0428 mSBC T2: Max_Latency = 0x000D (at 13..14), Voice_Setting = 0x0003 (at 15..16) */
+    cmd0428[13] = 0x0du;
+    cmd0428[14] = 0x00u;
+    cmd0428[15] = 0x03u;
+    cmd0428[16] = 0x00u;
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0428, sizeof(cmd0428), &cfg) == 1);
+    CHECK(cfg.Valid == 1u && cfg.HostPcm == 0u && cfg.HostRateHz == 16000u);
+
+    /* Truncated 0x0428 (< 17 bytes) must be rejected */
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0428, 16u, &cfg) == 0);
+
+    /* 0x0429 CVSD: Max_Latency = 0x0007 (at 17..18), Voice_Setting = 0x0060 (at 19..20) */
+    memset(cmd0429, 0, sizeof(cmd0429));
+    cmd0429[0] = 0x29u;
+    cmd0429[1] = 0x04u;
+    cmd0429[2] = 21u;
+    cmd0429[17] = 0x07u;
+    cmd0429[18] = 0x00u;
+    cmd0429[19] = 0x60u;
+    cmd0429[20] = 0x00u;
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0429, sizeof(cmd0429), &cfg) == 1);
+    CHECK(cfg.Valid == 1u && cfg.HostPcm == 1u && cfg.HostRateHz == 8000u);
+
+    /* 0x0429 mSBC: Max_Latency = 0x000D (at 17..18), Voice_Setting = 0x0003 (at 19..20) */
+    cmd0429[17] = 0x0du;
+    cmd0429[18] = 0x00u;
+    cmd0429[19] = 0x03u;
+    cmd0429[20] = 0x00u;
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0429, sizeof(cmd0429), &cfg) == 1);
+    CHECK(cfg.Valid == 1u && cfg.HostPcm == 0u && cfg.HostRateHz == 16000u);
+
+    /* Truncated 0x0429 (< 21 bytes) must be rejected */
+    CHECK(AppleBcmBtHciSnoopScoSetupCommand(cmd0429, 20u, &cfg) == 0);
+}
+
 int
 main(void)
 {
     TestWriteScoPcmCommand();
     TestHciScoSnoopAndFraming();
+    TestLegacySyncConnVoiceSetting();
     TestMsbcCrcBitAllocAndSilence();
     TestMsbcRoundTripSnr();
     TestMsbcSegmentedResyncAndPlc();

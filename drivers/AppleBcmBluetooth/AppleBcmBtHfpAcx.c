@@ -130,11 +130,13 @@ typedef enum _APPLE_BCM_BT_HFP_WORK_OP {
     HfpWorkOpArrival = 1,
     HfpWorkOpRemoval = 2,
     HfpWorkOpJackChanged = 3,
+    HfpWorkOpResume = 4,
 } APPLE_BCM_BT_HFP_WORK_OP;
 
 typedef struct _APPLE_BCM_BT_HFP_WORK_ITEM {
     APPLE_BCM_BT_HFP_WORK_OP Op;
     ULONG SlotIndex;
+    ULONG Generation;
     PWSTR LinkBuffer;
     USHORT LinkBytes;
 } APPLE_BCM_BT_HFP_WORK_ITEM;
@@ -226,6 +228,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_BT_HFP_TARGET_CTX,
 
 struct _APPLE_BCM_BT_HFP_DEVICE {
     APPLE_BCM_BT_HFP_MANAGER *Manager;
+    volatile LONG RefCount;
+    volatile LONG TornDown;
     ULONG SlotIndex;
     ULONG Generation;
     BOOLEAN InUse;
@@ -283,8 +287,10 @@ struct _APPLE_BCM_BT_HFP_MANAGER {
     ULONG WorkHead;
     ULONG WorkTail;
 
-    /* Active HFP bypass headset slots. */
-    APPLE_BCM_BT_HFP_DEVICE Devices[APPLE_BCM_HFP_MAX_DEVICES];
+    /* Active HFP bypass headset slots (dynamically allocated & refcounted so
+     * lingering child PDOs, circuits, jacks, IoTargets, and open ACXSTREAMs
+     * never alias a reconnecting headset on the same slot). */
+    APPLE_BCM_BT_HFP_DEVICE *Devices[APPLE_BCM_HFP_MAX_DEVICES];
     /* Per-slot stream control locks (parented to ParentDevice, never deleted
      * during per-headset teardown so concurrent Acquire/ReleaseScoChannel or
      * BtAudio property calls can never observe a NULL/deleted WDFWAITLOCK). */
@@ -345,6 +351,28 @@ AppleBcmHfpClearActiveScoLink(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr)
     AppleBcmBtClearScoLink(Mgr->BtContext);
 }
 
+/* Refcount helpers for dynamically allocated per-headset state. */
+static VOID
+AppleBcmHfpDevAddRef(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev)
+{
+    if (Dev != NULL)
+        (VOID)InterlockedIncrement(&Dev->RefCount);
+}
+
+static VOID
+AppleBcmHfpDevRelease(_In_opt_ APPLE_BCM_BT_HFP_DEVICE *Dev)
+{
+    if (Dev == NULL)
+        return;
+    if (InterlockedDecrement(&Dev->RefCount) == 0) {
+        if (Dev->SymbolicLink.Buffer != NULL) {
+            ExFreePoolWithTag(Dev->SymbolicLink.Buffer, APPLE_BCM_HFP_POOL_TAG);
+            Dev->SymbolicLink.Buffer = NULL;
+        }
+        ExFreePoolWithTag(Dev, APPLE_BCM_HFP_POOL_TAG);
+    }
+}
+
 /* Forward declarations. */
 static VOID AppleBcmHfpArmConnStatusAsync(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev);
 static VOID AppleBcmHfpArmStreamStatusAsync(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev);
@@ -358,6 +386,7 @@ static VOID
 AppleBcmHfpQueueWork(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr,
                      _In_ APPLE_BCM_BT_HFP_WORK_OP Op,
                      _In_ ULONG SlotIndex,
+                     _In_ ULONG Generation,
                      _In_opt_ PCUNICODE_STRING SymLink)
 {
     PWSTR copy = NULL;
@@ -385,6 +414,7 @@ AppleBcmHfpQueueWork(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr,
         APPLE_BCM_BT_HFP_WORK_ITEM *item = &Mgr->WorkQueue[Mgr->WorkHead];
         item->Op = Op;
         item->SlotIndex = SlotIndex;
+        item->Generation = Generation;
         item->LinkBuffer = copy;
         item->LinkBytes = bytes;
         Mgr->WorkHead = nextHead;
@@ -611,7 +641,7 @@ AppleBcmHfpConnStatusCompletion(_In_ WDFREQUEST Request,
             if (nowConn == 0)
                 AppleBcmHfpClearActiveScoLink(dev->Manager);
             AppleBcmHfpQueueWork(dev->Manager, HfpWorkOpJackChanged,
-                                 dev->SlotIndex, NULL);
+                                 dev->SlotIndex, dev->Generation, NULL);
         }
         AppleBcmHfpArmConnStatusAsync(dev);
     } else if (status != STATUS_CANCELLED &&
@@ -1563,6 +1593,13 @@ AppleBcmHfpEvtCapGetCapturePacket(_In_ ACXSTREAM Stream,
         return STATUS_INVALID_DEVICE_STATE;
 
     WdfSpinLockAcquire(ctx->Manager->HfpLock);
+    if (ctx->PacketsCompleted == 0ull) {
+        WdfSpinLockRelease(ctx->Manager->HfpLock);
+        *LastCapturePacket = 0u;
+        *QPCPacketStart = 0ull;
+        *MoreData = FALSE;
+        return STATUS_DEVICE_NOT_READY;
+    }
     *LastCapturePacket = (ULONG)(ctx->PacketsCompleted - 1ull);
     *QPCPacketStart = ctx->LastPacketQpc;
     WdfSpinLockRelease(ctx->Manager->HfpLock);
@@ -1638,6 +1675,19 @@ AppleBcmHfpEvtCapStreamCleanup(_In_ WDFOBJECT Object)
     AppleBcmHfpFreeRtPacketArrays(&oldPkts, &oldMdls, &oldBufs, oldCount);
 }
 
+static VOID
+AppleBcmHfpEvtCapStreamDestroy(_In_ WDFOBJECT Object)
+{
+    APPLE_BCM_BT_HFP_CAPTURE_STREAM *ctx =
+        AppleBcmHfpGetCaptureStream((ACXSTREAM)Object);
+
+    if (ctx != NULL && ctx->HfpDev != NULL) {
+        APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
+        ctx->HfpDev = NULL;
+        AppleBcmHfpDevRelease(dev);
+    }
+}
+
 static NTSTATUS
 AppleBcmHfpEvtCapCreateStream(_In_ WDFDEVICE Device,
                               _In_ ACXCIRCUIT Circuit,
@@ -1700,6 +1750,7 @@ AppleBcmHfpEvtCapCreateStream(_In_ WDFDEVICE Device,
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs,
                                             APPLE_BCM_BT_HFP_CAPTURE_STREAM);
     attrs.EvtCleanupCallback = AppleBcmHfpEvtCapStreamCleanup;
+    attrs.EvtDestroyCallback = AppleBcmHfpEvtCapStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attrs, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;
@@ -1707,6 +1758,7 @@ AppleBcmHfpEvtCapCreateStream(_In_ WDFDEVICE Device,
     ctx = AppleBcmHfpGetCaptureStream(stream);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Manager = mgr;
+    AppleBcmHfpDevAddRef(dev);
     ctx->HfpDev = dev;
     ctx->Stream = stream;
     ctx->SampleRate = rate;
@@ -1992,6 +2044,19 @@ AppleBcmHfpEvtRenStreamCleanup(_In_ WDFOBJECT Object)
     AppleBcmHfpFreeRtPacketArrays(&oldPkts, &oldMdls, &oldBufs, oldCount);
 }
 
+static VOID
+AppleBcmHfpEvtRenStreamDestroy(_In_ WDFOBJECT Object)
+{
+    APPLE_BCM_BT_HFP_RENDER_STREAM *ctx =
+        AppleBcmHfpGetRenderStream((ACXSTREAM)Object);
+
+    if (ctx != NULL && ctx->HfpDev != NULL) {
+        APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
+        ctx->HfpDev = NULL;
+        AppleBcmHfpDevRelease(dev);
+    }
+}
+
 static NTSTATUS
 AppleBcmHfpEvtRenCreateStream(_In_ WDFDEVICE Device,
                               _In_ ACXCIRCUIT Circuit,
@@ -2054,6 +2119,7 @@ AppleBcmHfpEvtRenCreateStream(_In_ WDFDEVICE Device,
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs,
                                             APPLE_BCM_BT_HFP_RENDER_STREAM);
     attrs.EvtCleanupCallback = AppleBcmHfpEvtRenStreamCleanup;
+    attrs.EvtDestroyCallback = AppleBcmHfpEvtRenStreamDestroy;
     status = AcxRtStreamCreate(Device, Circuit, &attrs, &StreamInit, &stream);
     if (!NT_SUCCESS(status))
         return status;
@@ -2061,6 +2127,7 @@ AppleBcmHfpEvtRenCreateStream(_In_ WDFDEVICE Device,
     ctx = AppleBcmHfpGetRenderStream(stream);
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Manager = mgr;
+    AppleBcmHfpDevAddRef(dev);
     ctx->HfpDev = dev;
     ctx->Stream = stream;
     ctx->SampleRate = rate;
@@ -2570,6 +2637,19 @@ AppleBcmHfpEvtChildReleaseHardware(_In_ WDFDEVICE Device,
     return STATUS_SUCCESS;
 }
 
+static VOID
+AppleBcmHfpEvtChildDestroy(_In_ WDFOBJECT Object)
+{
+    APPLE_BCM_BT_HFP_CHILD_CTX *childCtx =
+        AppleBcmHfpGetChildCtx((WDFDEVICE)Object);
+
+    if (childCtx != NULL && childCtx->HfpDev != NULL) {
+        APPLE_BCM_BT_HFP_DEVICE *dev = childCtx->HfpDev;
+        childCtx->HfpDev = NULL;
+        AppleBcmHfpDevRelease(dev);
+    }
+}
+
 static NTSTATUS
 AppleBcmHfpCreateChildAudioDevice(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev)
 {
@@ -2661,12 +2741,14 @@ AppleBcmHfpCreateChildAudioDevice(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev)
         goto Fail;
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLE_BCM_BT_HFP_CHILD_CTX);
+    attrs.EvtDestroyCallback = AppleBcmHfpEvtChildDestroy;
     status = WdfDeviceCreate(&pdoInit, &attrs, &child);
     if (!NT_SUCCESS(status))
         goto Fail;
     pdoInit = NULL; /* consumed */
 
     childCtx = AppleBcmHfpGetChildCtx(child);
+    AppleBcmHfpDevAddRef(Dev);
     childCtx->HfpDev = Dev;
     Dev->ChildDevice = child;
 
@@ -2713,6 +2795,19 @@ Fail:
  * Remote WDFIOTARGET query-remove / remove callbacks
  * ------------------------------------------------------------------ */
 
+static VOID
+AppleBcmHfpEvtTargetDestroy(_In_ WDFOBJECT Object)
+{
+    APPLE_BCM_BT_HFP_TARGET_CTX *ctx =
+        AppleBcmHfpGetTargetCtx((WDFIOTARGET)Object);
+
+    if (ctx != NULL && ctx->HfpDev != NULL) {
+        APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
+        ctx->HfpDev = NULL;
+        AppleBcmHfpDevRelease(dev);
+    }
+}
+
 static NTSTATUS
 AppleBcmHfpEvtTargetQueryRemove(_In_ WDFIOTARGET IoTarget)
 {
@@ -2727,7 +2822,7 @@ AppleBcmHfpEvtTargetQueryRemove(_In_ WDFIOTARGET IoTarget)
             (VOID)WdfRequestCancelSentRequest(dev->StreamStatusRequest);
         WdfIoTargetCloseForQueryRemove(IoTarget);
         AppleBcmHfpQueueWork(dev->Manager, HfpWorkOpRemoval, dev->SlotIndex,
-                             NULL);
+                             dev->Generation, NULL);
     }
     return STATUS_SUCCESS;
 }
@@ -2742,7 +2837,7 @@ AppleBcmHfpEvtTargetRemoveComplete(_In_ WDFIOTARGET IoTarget)
         APPLE_BCM_BT_HFP_DEVICE *dev = ctx->HfpDev;
         InterlockedExchange(&dev->Removing, 1);
         AppleBcmHfpQueueWork(dev->Manager, HfpWorkOpRemoval, dev->SlotIndex,
-                             NULL);
+                             dev->Generation, NULL);
     }
 }
 
@@ -2755,12 +2850,20 @@ AppleBcmHfpTeardownDevice(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev)
 {
     APPLE_BCM_BT_HFP_MANAGER *mgr;
 
-    if (Dev == NULL || !Dev->InUse)
+    if (Dev == NULL)
+        return;
+    if (InterlockedExchange(&Dev->TornDown, 1) != 0)
         return;
     mgr = Dev->Manager;
 
     InterlockedExchange(&Dev->Removing, 1);
     InterlockedExchange(&Dev->Connected, 0);
+    Dev->InUse = FALSE;
+
+    if (mgr != NULL && Dev->SlotIndex < APPLE_BCM_HFP_MAX_DEVICES &&
+        mgr->Devices[Dev->SlotIndex] == Dev) {
+        mgr->Devices[Dev->SlotIndex] = NULL;
+    }
 
     WdfSpinLockAcquire(mgr->HfpLock);
     if (mgr->ActiveCapture != NULL && mgr->ActiveCapture->HfpDev == Dev) {
@@ -2817,17 +2920,13 @@ AppleBcmHfpTeardownDevice(_In_ APPLE_BCM_BT_HFP_DEVICE *Dev)
             WdfObjectDelete(oldTarget);
     }
 
-    if (Dev->SymbolicLink.Buffer != NULL) {
-        ExFreePoolWithTag(Dev->SymbolicLink.Buffer, APPLE_BCM_HFP_POOL_TAG);
-        Dev->SymbolicLink.Buffer = NULL;
-        Dev->SymbolicLink.Length = 0u;
-        Dev->SymbolicLink.MaximumLength = 0u;
-    }
-
     Dev->ConnPending = 0;
     Dev->StreamStatusPending = 0;
-    Dev->InUse = FALSE;
-    HFP_LOG(DPFLTR_INFO_LEVEL, "slot=%lu torn down cleanly\n", Dev->SlotIndex);
+    HFP_LOG(DPFLTR_INFO_LEVEL, "slot=%lu gen=%lu torn down cleanly\n",
+            Dev->SlotIndex, Dev->Generation);
+    /* Drop the slot table's reference; Dev stays alive until its IoTarget,
+     * child PDO, and any open ACXSTREAMs finish destroying. */
+    AppleBcmHfpDevRelease(Dev);
 }
 
 static VOID
@@ -2835,6 +2934,7 @@ AppleBcmHfpHandleArrival(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr,
                          _In_ PCUNICODE_STRING SymLink)
 {
     APPLE_BCM_BT_HFP_DEVICE *dev = NULL;
+    ULONG freeSlot = APPLE_BCM_HFP_MAX_DEVICES;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_IO_TARGET_OPEN_PARAMS openParams;
     APPLE_BCM_BT_HFP_TARGET_CTX *targetCtx;
@@ -2849,27 +2949,34 @@ AppleBcmHfpHandleArrival(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr,
 
     /* Ignore duplicate arrival notifications for an already-tracked interface. */
     for (i = 0u; i < APPLE_BCM_HFP_MAX_DEVICES; i++) {
-        if (Mgr->Devices[i].InUse &&
-            Mgr->Devices[i].SymbolicLink.Buffer != NULL &&
-            RtlEqualUnicodeString(&Mgr->Devices[i].SymbolicLink, SymLink, TRUE)) {
+        APPLE_BCM_BT_HFP_DEVICE *cur = Mgr->Devices[i];
+        if (cur != NULL && cur->InUse &&
+            cur->SymbolicLink.Buffer != NULL &&
+            RtlEqualUnicodeString(&cur->SymbolicLink, SymLink, TRUE)) {
             return;
         }
-        if (!Mgr->Devices[i].InUse && dev == NULL)
-            dev = &Mgr->Devices[i];
+        if (cur == NULL && freeSlot == APPLE_BCM_HFP_MAX_DEVICES)
+            freeSlot = i;
     }
 
-    if (dev == NULL) {
+    if (freeSlot == APPLE_BCM_HFP_MAX_DEVICES) {
         HFP_LOG(DPFLTR_WARNING_LEVEL, "%s",
                 "HFP arrival ignored: all device slots in use\n");
         return;
     }
 
-    RtlZeroMemory(dev, sizeof(*dev));
+    dev = (APPLE_BCM_BT_HFP_DEVICE *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*dev), APPLE_BCM_HFP_POOL_TAG);
+    if (dev == NULL)
+        return;
+
     dev->Manager = Mgr;
-    dev->SlotIndex = (ULONG)(dev - Mgr->Devices);
+    dev->RefCount = 1; /* slot table reference */
+    dev->SlotIndex = freeSlot;
     dev->Generation = ++Mgr->NextGeneration;
     dev->InUse = TRUE;
     dev->CodecId = APPLE_BCM_BT_HFP_CODEC_MSBC;
+    Mgr->Devices[freeSlot] = dev;
 
     dev->SymbolicLink.Buffer = (PWSTR)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, (SIZE_T)SymLink->Length + sizeof(WCHAR),
@@ -2883,10 +2990,12 @@ AppleBcmHfpHandleArrival(_In_ APPLE_BCM_BT_HFP_MANAGER *Mgr,
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLE_BCM_BT_HFP_TARGET_CTX);
     attrs.ParentObject = Mgr->ParentDevice;
+    attrs.EvtDestroyCallback = AppleBcmHfpEvtTargetDestroy;
     status = WdfIoTargetCreate(Mgr->ParentDevice, &attrs, &dev->IoTarget);
     if (!NT_SUCCESS(status))
         goto Fail;
     targetCtx = AppleBcmHfpGetTargetCtx(dev->IoTarget);
+    AppleBcmHfpDevAddRef(dev);
     targetCtx->HfpDev = dev;
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(
@@ -3022,23 +3131,27 @@ AppleBcmHfpEvtPnpWorkItem(_In_ WDFWORKITEM WorkItem)
                     link.Length = item.LinkBytes;
                     link.MaximumLength = (USHORT)(item.LinkBytes + sizeof(WCHAR));
                     for (i = 0u; i < APPLE_BCM_HFP_MAX_DEVICES; i++) {
-                        if (mgr->Devices[i].InUse &&
-                            mgr->Devices[i].SymbolicLink.Buffer != NULL &&
-                            RtlEqualUnicodeString(&mgr->Devices[i].SymbolicLink,
+                        APPLE_BCM_BT_HFP_DEVICE *cur = mgr->Devices[i];
+                        if (cur != NULL && cur->InUse &&
+                            cur->SymbolicLink.Buffer != NULL &&
+                            RtlEqualUnicodeString(&cur->SymbolicLink,
                                                   &link, TRUE)) {
-                            AppleBcmHfpTeardownDevice(&mgr->Devices[i]);
+                            AppleBcmHfpTeardownDevice(cur);
                             break;
                         }
                     }
                 } else if (item.SlotIndex < APPLE_BCM_HFP_MAX_DEVICES) {
-                    AppleBcmHfpTeardownDevice(&mgr->Devices[item.SlotIndex]);
+                    APPLE_BCM_BT_HFP_DEVICE *cur = mgr->Devices[item.SlotIndex];
+                    if (cur != NULL && cur->Generation == item.Generation)
+                        AppleBcmHfpTeardownDevice(cur);
                 }
                 break;
 
             case HfpWorkOpJackChanged:
                 if (item.SlotIndex < APPLE_BCM_HFP_MAX_DEVICES) {
-                    APPLE_BCM_BT_HFP_DEVICE *dev = &mgr->Devices[item.SlotIndex];
-                    if (dev->InUse &&
+                    APPLE_BCM_BT_HFP_DEVICE *dev = mgr->Devices[item.SlotIndex];
+                    if (dev != NULL && dev->InUse &&
+                        dev->Generation == item.Generation &&
                         InterlockedCompareExchange(&dev->Removing, 0, 0) == 0) {
                         if (dev->CaptureJack != NULL)
                             AcxJackChangeStateNotification(dev->CaptureJack);
@@ -3048,6 +3161,50 @@ AppleBcmHfpEvtPnpWorkItem(_In_ WDFWORKITEM WorkItem)
                     }
                 }
                 break;
+
+            case HfpWorkOpResume: {
+                ULONG i;
+                for (i = 0u; i < APPLE_BCM_HFP_MAX_DEVICES; i++) {
+                    APPLE_BCM_BT_HFP_DEVICE *dev = mgr->Devices[i];
+                    WDFWAITLOCK lock = mgr->SlotStreamLocks[i];
+                    BOOLEAN jackChanged = FALSE;
+                    if (dev == NULL || !dev->InUse || lock == NULL)
+                        continue;
+
+                    WdfWaitLockAcquire(lock, NULL);
+                    if (InterlockedCompareExchange(&dev->Removing, 0, 0) == 0 &&
+                        dev->IoTarget != NULL &&
+                        InterlockedCompareExchange(&dev->ConnPending, 0, 0) == 0) {
+                        BOOL immediate = TRUE;
+                        BOOL nowConn = FALSE;
+                        ULONG_PTR returned = 0;
+                        NTSTATUS qst = AppleBcmHfpSendIoctlSync(
+                            dev->IoTarget,
+                            IOCTL_BTHHFP_DEVICE_GET_CONNECTION_STATUS_UPDATE,
+                            &immediate, sizeof(immediate), &nowConn,
+                            sizeof(nowConn), 2000u, &returned);
+                        if (NT_SUCCESS(qst) && returned >= sizeof(BOOL)) {
+                            LONG c = nowConn ? 1 : 0;
+                            LONG prev = InterlockedExchange(&dev->Connected, c);
+                            InterlockedExchange(&mgr->DiagLastConnected, c);
+                            if (prev != c)
+                                jackChanged = TRUE;
+                        }
+                        AppleBcmHfpArmConnStatusAsync(dev);
+                    }
+                    WdfWaitLockRelease(lock);
+
+                    if (jackChanged &&
+                        InterlockedCompareExchange(&dev->Removing, 0, 0) == 0) {
+                        if (dev->CaptureJack != NULL)
+                            AcxJackChangeStateNotification(dev->CaptureJack);
+                        if (dev->RenderJack != NULL)
+                            AcxJackChangeStateNotification(dev->RenderJack);
+                        AppleBcmBtHfpAcxPersistDiag(mgr->BtContext);
+                    }
+                }
+                break;
+            }
 
             default:
                 break;
@@ -3075,10 +3232,12 @@ AppleBcmHfpPnpNotifyCallback(_In_ PVOID NotificationStructure,
     if (RtlEqualMemory(&note->Event, &kHfpGuidInterfaceArrival, sizeof(GUID))) {
         InterlockedIncrement(&mgr->DiagArrivals);
         InterlockedExchange(&mgr->DiagStep, 2);
-        AppleBcmHfpQueueWork(mgr, HfpWorkOpArrival, 0u, note->SymbolicLinkName);
+        AppleBcmHfpQueueWork(mgr, HfpWorkOpArrival, 0u, 0u,
+                             note->SymbolicLinkName);
     } else if (RtlEqualMemory(&note->Event, &kHfpGuidInterfaceRemoval,
                               sizeof(GUID))) {
-        AppleBcmHfpQueueWork(mgr, HfpWorkOpRemoval, 0u, note->SymbolicLinkName);
+        AppleBcmHfpQueueWork(mgr, HfpWorkOpRemoval, 0u, 0u,
+                             note->SymbolicLinkName);
     }
     return STATUS_SUCCESS;
 }
@@ -3198,35 +3357,10 @@ AppleBcmBtHfpAcxStart(_In_ PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
 
     InterlockedExchange(&mgr->Stopping, 0);
     if (mgr->PnpNotifyEntry != NULL) {
-        /* Resuming from S4/D3: keep existing HFP child PDOs intact (no
-         * surprise-removal/MMDEVAPI endpoint churn) and re-arm any async
-         * connection-status listener cancelled during suspend. */
-        ULONG i;
-        for (i = 0u; i < APPLE_BCM_HFP_MAX_DEVICES; i++) {
-            APPLE_BCM_BT_HFP_DEVICE *dev = &mgr->Devices[i];
-            if (dev->InUse &&
-                InterlockedCompareExchange(&dev->Removing, 0, 0) == 0 &&
-                dev->IoTarget != NULL &&
-                InterlockedCompareExchange(&dev->ConnPending, 0, 0) == 0) {
-                BOOL immediate = TRUE;
-                BOOL nowConn = FALSE;
-                ULONG_PTR returned = 0;
-                NTSTATUS qst = AppleBcmHfpSendIoctlSync(
-                    dev->IoTarget,
-                    IOCTL_BTHHFP_DEVICE_GET_CONNECTION_STATUS_UPDATE,
-                    &immediate, sizeof(immediate), &nowConn, sizeof(nowConn),
-                    2000u, &returned);
-                if (NT_SUCCESS(qst) && returned >= sizeof(BOOL)) {
-                    LONG c = nowConn ? 1 : 0;
-                    LONG prev = InterlockedExchange(&dev->Connected, c);
-                    InterlockedExchange(&mgr->DiagLastConnected, c);
-                    if (prev != c)
-                        AppleBcmHfpQueueWork(mgr, HfpWorkOpJackChanged,
-                                             dev->SlotIndex, NULL);
-                }
-                AppleBcmHfpArmConnStatusAsync(dev);
-            }
-        }
+        /* Resuming from S4/D3: serialize connection-status refresh and async
+         * re-arm onto PnpWorkItem (and under SlotStreamLocks[i]) so it cannot
+         * race with concurrent headset teardown or IoTarget deletion. */
+        AppleBcmHfpQueueWork(mgr, HfpWorkOpResume, 0u, 0u, NULL);
         return;
     }
 
@@ -3494,10 +3628,19 @@ AppleBcmBtHfpAcxSuspend(_In_ PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         return;
     mgr = (APPLE_BCM_BT_HFP_MANAGER *)Context->HfpState;
 
-    if (mgr->AudioTimer != NULL) {
-        InterlockedExchange(&mgr->TimerRunning, 0);
+    /* Synchronize with AppleBcmHfpUpdateAudioTimerLocked() under HfpLock after
+     * setting Stopping = 1 so no concurrent stream callback can start AudioTimer
+     * after WdfTimerStop(TRUE) returns. */
+    WdfSpinLockAcquire(mgr->HfpLock);
+    if (mgr->ActiveCapture != NULL)
+        mgr->ActiveCapture->Running = FALSE;
+    if (mgr->ActiveRender != NULL)
+        mgr->ActiveRender->Running = FALSE;
+    InterlockedExchange(&mgr->TimerRunning, 0);
+    WdfSpinLockRelease(mgr->HfpLock);
+
+    if (mgr->AudioTimer != NULL)
         (VOID)WdfTimerStop(mgr->AudioTimer, TRUE);
-    }
 
     /* Clear active SCO link state on both manager and transport contexts
      * without tearing down HFP child audio PDOs across D3/S4 transitions. */
@@ -3526,10 +3669,19 @@ AppleBcmBtHfpAcxStop(_In_ PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         mgr->PnpNotifyEntry = NULL;
     }
 
-    if (mgr->AudioTimer != NULL) {
-        InterlockedExchange(&mgr->TimerRunning, 0);
+    /* Synchronize with AppleBcmHfpUpdateAudioTimerLocked() under HfpLock after
+     * setting Stopping = 1 so no concurrent stream callback can start AudioTimer
+     * after WdfTimerStop(TRUE) returns. */
+    WdfSpinLockAcquire(mgr->HfpLock);
+    if (mgr->ActiveCapture != NULL)
+        mgr->ActiveCapture->Running = FALSE;
+    if (mgr->ActiveRender != NULL)
+        mgr->ActiveRender->Running = FALSE;
+    InterlockedExchange(&mgr->TimerRunning, 0);
+    WdfSpinLockRelease(mgr->HfpLock);
+
+    if (mgr->AudioTimer != NULL)
         (VOID)WdfTimerStop(mgr->AudioTimer, TRUE);
-    }
 
     if (mgr->PnpWorkItem != NULL)
         WdfWorkItemFlush(mgr->PnpWorkItem);
@@ -3554,8 +3706,8 @@ AppleBcmBtHfpAcxStop(_In_ PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     AppleBcmBtClearScoLink(Context);
 
     for (i = 0u; i < APPLE_BCM_HFP_MAX_DEVICES; i++) {
-        if (mgr->Devices[i].InUse)
-            AppleBcmHfpTeardownDevice(&mgr->Devices[i]);
+        if (mgr->Devices[i] != NULL)
+            AppleBcmHfpTeardownDevice(mgr->Devices[i]);
     }
 }
 

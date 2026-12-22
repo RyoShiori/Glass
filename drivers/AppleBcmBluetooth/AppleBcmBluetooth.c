@@ -1860,8 +1860,10 @@ AppleBcmBtEnqueueScoFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
     AppleBcmDartArenaWriteBarrier();
     barOk = AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_SLEEP_CONTROL,
                                   APPLE_BCM_BT_BAR0_SLEEP_CONTROL_AWAKE);
-    state->TransferHead[AppleBcmBtScoH2D] = next;
-    AppleBcmDartArenaWriteBarrier();
+    if (barOk) {
+        state->TransferHead[AppleBcmBtScoH2D] = next;
+        AppleBcmDartArenaWriteBarrier();
+    }
     /*
      * Do NOT ring Doorbell 6 on SCO_H2D. Upstream Linux hci_bcm4377.c:957
      * skips doorbells for sync rings (`if (!ring->sync)`). Doorbell 6 is
@@ -1958,19 +1960,20 @@ AppleBcmBtEnsureScoRoutingHci(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         !Context->TransportReady || !Context->ExtendedRingsReady)
         return STATUS_SUCCESS;
 
-    if (InterlockedCompareExchange(&Context->ScoRoutingConfigured, 0, 0) != 0)
+    if (InterlockedCompareExchange(&Context->ScoRoutingConfigured, 1, 0) != 0)
         return STATUS_SUCCESS;
 
     cmdLen = AppleBcmBtBuildWriteScoPcmIntParamCommand(
         cmd, sizeof(cmd), APPLE_BCM_BT_SCO_ROUTING_HCI);
-    if (cmdLen == 0)
+    if (cmdLen == 0) {
+        InterlockedExchange(&Context->ScoRoutingConfigured, 0);
         return STATUS_INVALID_PARAMETER;
+    }
 
     status = AppleBcmBtSendHciCommand(Context, cmd, (ULONG)cmdLen, event,
                                       &eventLen, TRUE);
     if (NT_SUCCESS(status) && eventLen >= 6 && event[0] == 0x0e &&
         event[5] == 0x00) {
-        InterlockedExchange(&Context->ScoRoutingConfigured, 1);
         BT_LOG(DPFLTR_INFO_LEVEL, "%s",
                "stage=sco-routing Broadcom 0xFC1C SCO_Routing=HCI accepted\n");
         return STATUS_SUCCESS;
@@ -1981,7 +1984,6 @@ AppleBcmBtEnsureScoRoutingHci(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
            "(evLen=%lu ev0=0x%02x hciStatus=0x%02x); continuing\n",
            status, eventLen, eventLen >= 1 ? event[0] : 0xffu,
            eventLen >= 6 ? event[5] : 0xffu);
-    InterlockedExchange(&Context->ScoRoutingConfigured, 1);
     return status;
 }
 
