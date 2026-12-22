@@ -74,9 +74,11 @@ typedef struct _AURORA_UASP_CMD_SLOT {
     BOOLEAN AbortRequested;
     BOOLEAN HasData;
     BOOLEAN DataIsIn;
+    BOOLEAN UseStreams;
     BOOLEAN NonStreamReadySeen;
 
     LONG PendingRefs;
+    USBD_PIPE_HANDLE StatusPipeHandle;
 
     PSTORAGE_REQUEST_BLOCK Srb;
     ULONG DataRequested;
@@ -118,10 +120,12 @@ struct _AURORA_UASP_ADAPTER {
     AURORA_UASP_PIPE DataInPipe;
     AURORA_UASP_PIPE DataOutPipe;
 
+    ULONG NegotiatedStreamCount;
     ULONG StreamCount;
     ULONG CmdSlotCount;
     BOOLEAN StreamsOpen;
 
+    KSPIN_LOCK IoGateLock;
     KSPIN_LOCK PoolLock;
     aurora_uasp_tag_pool TagPool;
     PAURORA_UASP_CMD_SLOT Slots;
@@ -132,6 +136,7 @@ struct _AURORA_UASP_ADAPTER {
     volatile LONG Removing;
     volatile LONG SurpriseRemoved;
     volatile LONG Stopping;
+    volatile LONG DeviceFailed;
     volatile LONG Recovering;
     volatile LONG RecoveryQueued;
     volatile LONG RecoveryMask;
