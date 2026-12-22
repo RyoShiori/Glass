@@ -1215,12 +1215,13 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
                                    const J813S_CONTEXT *C)
 {
     HANDLE Key = NULL;
-    static const PCWSTR Names[10] = {
+    static const PCWSTR Names[] = {
         L"DcpS2rSuspends", L"DcpS2rResumes", L"DcpS2rLastStep",
         L"DcpS2rLastStatus", L"DcpS2rCpuPsOff", L"DcpS2rCpuPsOn",
         L"DcpS2rDiag1", L"DcpS2rDiag2", L"DcpS2rDiag3", L"DcpS2rDiag4",
+        L"DcpDarkUnmaps", L"DcpDarkFlushes", L"DcpDarkSlots",
     };
-    ULONG Vals[10];
+    ULONG Vals[RTL_NUMBER_OF(Names)];
     ULONG LastCbTag = 0;
     ULONG LastDeclTag = 0;
 
@@ -1250,10 +1251,13 @@ static VOID J813sWriteS2rTelemetry(const struct asi_direct_session *Session,
               (ULONG)(Session->dcpep.callbacks_declined & 0xffffu);
     Vals[8] = LastCbTag;
     Vals[9] = LastDeclTag;
+    Vals[10] = Session->dark_unmaps;
+    Vals[11] = Session->dark_flushes;
+    Vals[12] = Session->dark_slots;
 
     if (!NT_SUCCESS(J813sOpenParamsKey(KEY_SET_VALUE, &Key)))
         return;
-    for (ULONG i = 0; i < 10u; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(Names); i++) {
         UNICODE_STRING Name;
         RtlInitUnicodeString(&Name, Names[i]);
         (VOID)ZwSetValueKey(Key, &Name, 0, REG_DWORD, &Vals[i], sizeof(ULONG));
@@ -4882,9 +4886,8 @@ NTSTATUS AppleDisplayDirectScanoutUnmap(APPLE_DISPLAY_SCANOUT_HANDLE Handle)
     if (Run == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
     J813sLock(Run);
-    Status = (Run->Stopped || 
-              Run->Session->s2r_state == ASI_DIRECT_S2R_DOMAINS_OFF ||
-              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ? 
+    Status = (Run->Stopped ||
+              Run->Session->s2r_state == ASI_DIRECT_S2R_FAULTED) ?
              STATUS_DEVICE_NOT_READY :
         J813sExternalStatus(asi_direct_external_unmap(&Run->External,
             (uint64_t)(ULONG_PTR)Handle));
