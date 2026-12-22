@@ -24,6 +24,7 @@
 
 #include "AppleAgxWddm.h"
 #include "AppleAgxWddmFlipSwitch.h"
+#include "agxw_agx3_boot.h"
 #include "agxw_unified_snapshot_copy.h"
 #include "agxw_unified_refill_origin.h"
 #include "agxw_vsync_schedule.h"
@@ -1044,6 +1045,7 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncWorkQueued, 0);
     (VOID)InterlockedExchange(
         &Adapter->DisplayRetirementReapRequested, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayRetirementReapOwed, 0);
     Adapter->DisplayVsyncTimer = NULL;
     KeInitializeSpinLock(&Adapter->DisplayVsyncTimerLock);
     ExInitializeRundownProtection(&Adapter->DisplayVsyncRundown);
@@ -3477,6 +3479,9 @@ static VOID AgxwDisplayReapDestroyedRetiredSurfaces(
     _Inout_ PAGXW_ADAPTER Adapter)
 {
     BOOLEAN released = FALSE;
+    NTSTATUS refused = STATUS_SUCCESS;
+    ULONG_PTR refusedHandle = 0u;
+    ULONG owed = 0u;
     ULONG index;
 
     for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
@@ -3504,16 +3509,23 @@ static VOID AgxwDisplayReapDestroyedRetiredSurfaces(
                 Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
                 surface->Handle, &retired);
             if (!NT_SUCCESS(status)) {
+                refused = status;
+                refusedHandle = (ULONG_PTR)surface->Handle;
+                owed++;
                 continue;
             }
         }
         if (retired == 0u) {
+            owed++;
             continue;
         }
         status = Adapter->DisplayScanoutInterface.UnmapScanout(
             Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
             surface->Handle);
         if (!NT_SUCCESS(status)) {
+            refused = status;
+            refusedHandle = (ULONG_PTR)surface->Handle;
+            owed++;
             continue;
         }
         if (InterlockedCompareExchangePointer(
@@ -3535,6 +3547,25 @@ static VOID AgxwDisplayReapDestroyedRetiredSurfaces(
     }
     if (released) {
         AgxwReapPendingDestroyAllocations(Adapter);
+    }
+    /* A refusal keeps display memory: journal the first of a row. */
+    if (InterlockedExchange(&Adapter->DisplayRetirementReapOwed,
+                            (LONG)owed) == 0 &&
+        !NT_SUCCESS(refused) && AgxwUsesAgx3Backend(Adapter)) {
+        AgxwG17RenderJournal(Adapter, AGXW_G17_DDI_SERVICE,
+                             AGXW_G17_REASON_SURFACE_KEPT, refused, owed,
+                             refusedHandle);
+    }
+}
+
+/* Ask the display worker for another pass if the last one left something. */
+VOID AgxwDisplayRetryOwedReap(_Inout_ PAGXW_ADAPTER Adapter)
+{
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayRetirementReapOwed, 0, 0) != 0) {
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayRetirementReapRequested, 1);
+        AgxwQueueDisplayFlipWorker(Adapter);
     }
 }
 
@@ -6322,6 +6353,7 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
     }
     (VOID)InterlockedExchange(&Adapter->DisplayPowerWakeTransition, 0);
     KeMemoryBarrier();
+    AgxwDisplayRetryOwedReap(Adapter);
     AgxwQueueDisplayFlipWorker(Adapter);
     return STATUS_SUCCESS;
 }

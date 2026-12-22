@@ -8146,6 +8146,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                 adapter, pCreateAllocation, &diagnostic, status,
                 AGXW_ATOMIC_ALLOCATION_TRACE_RETRY);
         }
+        AgxwDisplayRetryOwedReap(adapter);
         AgxwReapPendingDestroyAllocations(adapter);
         status = atomic_request
                      ? AgxwCreateAtomicScanoutPair(
@@ -8439,8 +8440,9 @@ static BOOLEAN AgxwAllocationQuiescentLocked(const AGXW_ALLOCATION *allocation)
 
 /* Reclaim allocations whose destroy was deferred and whose last reference has
  * since dropped. Runs the retirement under DeviceLock, finishes each teardown
- * outside it. A failed validation leaves the list intact. Skip that entry
- * and stop when a complete pass makes no progress. */
+ * outside it. A failed validation leaves the list intact; pass over a wedged
+ * record so it can neither spin this loop nor hold the others, and stop when
+ * a complete pass makes no progress. */
 VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
