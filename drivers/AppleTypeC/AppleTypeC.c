@@ -2256,6 +2256,22 @@ static NTSTATUS AtcPhyConfigureModeT6050(
     return STATUS_NOT_SUPPORTED;
 }
 
+static void AtcPhyFinishDeferredUsb2Bringup(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    BOOLEAN DeferUsb2Bringup,
+    BOOLEAN Usb2NeedsOffDelay
+    )
+{
+    if (!DeferUsb2Bringup) {
+        return;
+    }
+    if (Usb2NeedsOffDelay) {
+        DelayUs(1000);
+    }
+    AtcPhyEnsureUsb2HostOn(Ctx, Port);
+}
+
 static NTSTATUS AtcPhyConfigureMode(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
@@ -2265,6 +2281,8 @@ static NTSTATUS AtcPhyConfigureMode(
 {
     NTSTATUS st;
     uint16_t p = (uint16_t)Port->PortIndex;
+    BOOLEAN deferUsb2Bringup = FALSE;
+    BOOLEAN usb2NeedsOffDelay = FALSE;
 
     if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
         return AtcPhyConfigureModeT6050(Ctx, Port, Mode, Flipped);
@@ -2323,9 +2341,12 @@ static NTSTATUS AtcPhyConfigureMode(
             } else {
                 if (Port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
                     AtcPhyUsb2PowerOff(Port);
-                    DelayUs(1000);
+                    usb2NeedsOffDelay = TRUE;
                 }
-                AtcPhyEnsureUsb2HostOn(Ctx, Port);
+                /* Defer USB2PHY host bring-up until after ATCPHY/USB3 PIPE setup so
+                 * ATCPHY power-on does not glitch USB2 and HUB3 links before HUB2
+                 * powers downstream ports. */
+                deferUsb2Bringup = TRUE;
             }
         } else {
             AtcPhyEnsureUsb2HostOn(Ctx, Port);
@@ -2353,6 +2374,7 @@ static NTSTATUS AtcPhyConfigureMode(
         if (Mode == APPLE_TYPEC_MODE_OFF || Mode == APPLE_TYPEC_MODE_USB2) {
             (void)AtcPhyPowerOff(Port);
             PipeEnableDummyPhy(Ctx, Port);
+            AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
             Port->ActivePhyMode = Mode;
             Port->ActiveFlipped = Flipped;
             Port->ReconfigCount++;
@@ -2367,6 +2389,7 @@ static NTSTATUS AtcPhyConfigureMode(
     DelayUs(100);
     st = AtcPhyPowerOn(Port);
     if (!NT_SUCCESS(st)) {
+        AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
         Port->LastError = (uint32_t)st;
         return st;
     }
@@ -2445,6 +2468,7 @@ static NTSTATUS AtcPhyConfigureMode(
                    AUS_COMMON_DIG_RCAL1_DONE, 100000)) {
         TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: RCAL1 calibration timeout (mode=%u, RCAL1=0x%x)\n",
                   Port->PortIndex, Mode, RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1));
+        AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
         Port->LastError = (uint32_t)STATUS_IO_TIMEOUT;
         return STATUS_IO_TIMEOUT;
     }
@@ -2455,10 +2479,13 @@ static NTSTATUS AtcPhyConfigureMode(
             TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u: USB3 PIPE switch failed 0x%08x; parking DUMMY\n",
                       Port->PortIndex, st);
             (void)PipeSwitchToDummy(Ctx, Port, FALSE);
+            AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
             Port->LastError = (uint32_t)st;
             return st;
         }
     }
+
+    AtcPhyFinishDeferredUsb2Bringup(Ctx, Port, deferUsb2Bringup, usb2NeedsOffDelay);
 
     Port->ActivePhyMode = Mode;
     Port->ActiveFlipped = Flipped;
