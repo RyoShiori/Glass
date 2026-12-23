@@ -5726,10 +5726,17 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                          * nowhere visible to land and never will, so there is
                          * nothing left to wait for. No swap is invented, which
                          * is what made 0.1.757's SUCCESS return strand the
-                         * caller and TDR the adapter. The displayed address is
-                         * deliberately NOT touched, because nothing new
-                         * reached the panel and the retirement cookie must
-                         * keep naming what is actually on it. */
+                         * caller and TDR the adapter.
+                         *
+                         * dxgkrnl learns of it only through a vsync, so report
+                         * it as any other retirement: address, typed present
+                         * ID, then an immediate notification, before the next
+                         * flip replaces the address.  MEASURED on J416s: on
+                         * panel wake two flips arrive before the source is
+                         * visible again.  Unreported, dxgkrnl waited 5 s for
+                         * them and reset the GPU (0x117, reason 3).  The
+                         * address is only a cookie; the surface being scanned
+                         * out is DisplayCurrentScanoutSurface. */
                         (VOID)InterlockedIncrement(
                             &adapter->DisplayScanoutCompletionCount);
                         (VOID)InterlockedIncrement(
@@ -5737,6 +5744,17 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipCompletedGeneration,
                             (LONG64)generation);
+                        if ((set_address_flags &
+                             AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u) {
+                            (VOID)InterlockedExchange64(
+                                &adapter->DisplayFlipDisplayedAddress,
+                                address.QuadPart);
+                            (VOID)InterlockedExchange(
+                                &adapter->DisplayFlipDisplayedAddressValid, 1);
+                        }
+                        AgxwDisplayTriggerHardwareVsync(
+                            adapter, AgxwDisplayPublishLatchedMpoState(
+                                         adapter, &mpo_state));
                         /* Retired, so it is NOT deferred.
                          *
                          * Deferring keeps the slot and makes the worker

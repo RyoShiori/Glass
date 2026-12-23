@@ -1719,6 +1719,41 @@ static NTSTATUS AppleDisplayIomfbSetNativeMode(
     return ModeContext->A412Status;
 }
 
+/*
+ * MEASURED on J416s (T6020, 13.5 DCP): with the IOMFB client open, the iBoot
+ * endpoint's SET_POWER(0) cuts the backlight but never answers, and every swap
+ * after it times out, so the panel stays dark until the driver restarts.  The
+ * power transition needs its dcpep callbacks answered, and A472 is the call
+ * whose wait does that.
+ */
+static NTSTATUS AppleDisplayIomfbSetPower(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, BOOLEAN Power)
+{
+    uint32_t SavedQuiet = Platform->Dcpep.call_quiet_poll_limit;
+    uint64_t SavedDeadline = Platform->Dcpep.call_deadline_us;
+    BOOLEAN SavedSpin = Platform->DcpepPumpSpin;
+    uint32_t FirmwareResult = 0u;
+    int CoreStatus;
+
+    Platform->Dcpep.call_quiet_poll_limit =
+        APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS;
+    Platform->Dcpep.call_deadline_us =
+        AppleDisplayDcpepNowUs(Platform) + ASI_DISP_IOMFB_MODESET_DEADLINE_US;
+    Platform->DcpepPumpSpin = FALSE;
+    CoreStatus = asi_dcp_iomfb_client_set_power_state(
+        &Platform->Iomfb, Power != FALSE, &FirmwareResult);
+    Platform->DcpepPumpSpin = SavedSpin;
+    Platform->Dcpep.call_deadline_us = SavedDeadline;
+    Platform->Dcpep.call_quiet_poll_limit = SavedQuiet;
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+               "AppleDisplay: IOMFB A472 power=%u core=%d result=%08lx\n",
+               Power ? 1u : 0u, CoreStatus, FirmwareResult);
+    if (CoreStatus == ASI_DCP_IOMFB_OK)
+        return STATUS_SUCCESS;
+    return Platform->Dcpep.channel_dirty != 0u ? STATUS_IO_TIMEOUT
+                                               : STATUS_DEVICE_PROTOCOL_ERROR;
+}
+
 static NTSTATUS AppleDisplayIomfbClientTeardown(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
 {
@@ -4536,7 +4571,9 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
             Platform->SurfacePublished = FALSE;
             Platform->InheritedScanoutRetained = FALSE;
         }
-        Status = AppleDisplayIbootSetPower(Platform, Power);
+        Status = Platform->IomfbClientOpen
+                     ? AppleDisplayIomfbSetPower(Platform, Power)
+                     : AppleDisplayIbootSetPower(Platform, Power);
         if (!NT_SUCCESS(Status)) {
             return Status;
         }
@@ -4555,11 +4592,15 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
 
         Delay.QuadPart = -1000000;
         (void)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-        Status = AppleDisplayIbootSetSurface(
-            Platform, Platform->SurfaceDva, Platform->SurfaceStride,
-            Platform->SurfaceWidth, Platform->SurfaceHeight);
-        if (!NT_SUCCESS(Status)) {
-            return Status;
+        /* The client keeps its mode across A472, and the next swap brings the
+         * picture back. Repeating A412 here takes 2 s, long enough for dxgkrnl
+         * to declare the adapter hung; the iBoot endpoint no longer answers. */
+        if (!Platform->IomfbClientOpen) {
+            Status = AppleDisplayIbootSetSurface(
+                Platform, Platform->SurfaceDva, Platform->SurfaceStride,
+                Platform->SurfaceWidth, Platform->SurfaceHeight);
+            if (!NT_SUCCESS(Status))
+                return Status;
         }
         Platform->CurrentSurfaceToken = 0;
         Platform->CurrentSurfaceDva = Platform->SurfaceDva;
