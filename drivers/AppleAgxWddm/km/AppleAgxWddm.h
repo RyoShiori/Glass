@@ -99,6 +99,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_unified_admission.h"
 #include "agxw_memory.h"
 #include "agxw_paging.h"
+#include "agxw_direct_wb_marks.h"
 #include "agxw_queue.h"
 #include "agxw_resources.h"
 #include "agxw_startmode.h"
@@ -708,6 +709,11 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     ULONG CopyMarkCount;
     uint64_t CopyMarkBaseVa;
     uint64_t CopyMarks[32];
+    /* 0.1.966.12: one bit per entry (2,048 entries of a 16 KiB leaf twin)
+     * marking valid direct (non-shadowed) leaf PTEs belonging to CPU-cached
+     * (AGXW_DIRECT_CACHE_WRITEBACK) allocations so AgxwPrimaryWritesAcquireLocked
+     * can batch-clean them with EL1 DC CVAC in O(1) without hash tables. */
+    struct agxw_direct_wb_marks DirectWb;
     /* Boot 2 (item 1, a16; the independent review's C2): for a leaf table,
      * the GPU VA it covers, as VidMm's level-0 UPDATEs of it name it
      * (FirstPteVirtualAddress less StartIndex). LeafBaseState: 0 unknown, 1
@@ -4426,6 +4432,32 @@ typedef struct _AGXW_ADAPTER {
      * page-table twins with NULL/unattributed OwnerProcess. When zero, per-
      * process ShadowUatLeafCount / NonPrimaryShadowUatLeafCount are exact. */
     ULONG UnattributedShadowUatLeaves;
+    /* Kernel-side authentication table for user-context Blt present packets
+     * built by AgxwPresent(Flags.Blt=1) and consumed once by
+     * AgxwSubmitUserPresentPacket (appended at tail; earlier offsets frozen). */
+#define AGXW_USER_BLT_AUTH_SLOTS 64u
+    uint64_t UserBltAuthSecret;
+    ULONG UserBltAuthNextSeq;
+    struct _AGXW_USER_BLT_AUTH_ENTRY {
+        BOOLEAN InUse;
+        ULONG Token;
+        HANDLE ContextHandle;
+        HANDLE SourceAllocation;
+        HANDLE DestinationAllocation;
+        uint64_t SourceApertureOffset;
+        uint64_t DestinationApertureOffset;
+        uint64_t SourceVirtualAddress;
+        uint64_t DestinationVirtualAddress;
+        ULONG Flags;
+    } UserBltAuthSlots[AGXW_USER_BLT_AUTH_SLOTS];
+    /* 0.1.966.12: DeviceLock-owned batch buffer for direct WB page PAs
+     * cleaned via EL1 AgxwCleanDcachePoc inside AgxwPrimaryWritesAcquireLocked. */
+    uint64_t *DirectWbCleanPas;
+    ULONG DirectWbCleanCapacity;
+    /* 0.1.966.17: DeviceLock-owned staging bitset for intra-table overlapping
+     * COPY_PAGE_TABLE_ENTRIES direct-WB mark propagation (appended at tail so
+     * all earlier crash-forensics offsets remain frozen). */
+    uint64_t PagingStagingDirectWbMarks[AGXW_DIRECT_WB_MARK_WORDS];
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 #define AGXW_SHADOW_COPY_HELPER_THREADS 5u
@@ -5005,12 +5037,8 @@ typedef struct _AGXW_DEVICE {
     uint64_t DirectReadRangeCacheShadowGen;
     uint32_t DirectReadRangeCacheEpoch;
     uint32_t DirectReadRangeCacheVictim;
-    struct {
-        uint64_t StartVa;
-        uint64_t EndVa;
-        uint32_t Epoch;
-        BOOLEAN Writable;
-    } DirectReadRangeCache[512][2];
+    struct agxw_direct_range_cache_slot DirectReadRangeCache[AGXW_DIRECT_RANGE_CACHE_SETS]
+                                                            [AGXW_DIRECT_RANGE_CACHE_WAYS];
 } AGXW_DEVICE, *PAGXW_DEVICE;
 
 #define AGXW_PROCESS_MAGIC 0x50585847u /* 'GXXP' */
@@ -5146,9 +5174,14 @@ typedef struct _AGXW_CONTEXT {
  */
 #define AGXW_CDD_PRESENT_MAX_RECTS 64u
 #define AGXW_CDD_DMA_MAGIC UINT32_C(0x50444443) /* 'CDDP' */
+#define AGXW_USER_BLT_DMA_MAGIC UINT32_C(0x544C4255) /* 'UBLT' */
 #define AGXW_CDD_DMA_VERSION 2u
 #define AGXW_CDD_DMA_FLAG_BLT UINT32_C(0x1)
 #define AGXW_CDD_DMA_FLAG_COLOR_FILL UINT32_C(0x2)
+#define AGXW_USER_BLT_FLAG_SRC_LOCAL UINT32_C(0x100)
+#define AGXW_USER_BLT_FLAG_DST_LOCAL UINT32_C(0x200)
+#define AGXW_USER_BLT_FLAG_SRC_APERTURE UINT32_C(0x400)
+#define AGXW_USER_BLT_FLAG_DST_APERTURE UINT32_C(0x800)
 #define AGXW_CDD_REJECT_DIRECT_FLIP_ONLY 1u
 #define AGXW_CDD_DMA_STATE_BUILT 1u
 #define AGXW_CDD_DMA_STATE_PATCHED 2u
@@ -5446,6 +5479,9 @@ struct agxw_g17_boot *AgxwG17SessionBoot(PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwG17SessionStopRetained(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the GPU off's steps 2-4 (AppleAgxWddmUnifiedGpu.c). */
 NTSTATUS AgxwG17SessionGpuOffLocked(PAGXW_ADAPTER Adapter, ULONG *Step, ULONG64 *Last);
+/* DeviceLock held, PASSIVE: cleanly halt ASC, disarm G17IrqArmed, and power off
+ * PMGR_GFX/AFR/GPX for S4/Fast Startup suspend without marking the GPU dead. */
+NTSTATUS AgxwG17SessionSuspendGpuOffLocked(PAGXW_ADAPTER Adapter);
 /* DeviceLock held, PASSIVE: the session after hibernation. PowerLost is 0 while
  * the firmware still runs, else an AGXW_G17_POWER_LOST_* reason. */
 ULONG AgxwG17SessionPowerLostLocked(PAGXW_ADAPTER Adapter);
@@ -5654,7 +5690,7 @@ BOOLEAN AgxwG17RenderFencesOutstanding(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIdlePollDue(PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsPowerSuspended(_In_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwG17RenderIsDisplayOff(_In_ PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwG17RenderSuspend(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN PowerOffGpu);
 NTSTATUS AgxwG17RenderResume(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwG17RenderSetDisplayOff(_Inout_ PAGXW_ADAPTER Adapter, _In_ BOOLEAN DisplayOff);
 /* Any IRQL: TRUE when an in-flight G17 job is in a phase without a firmware
@@ -5990,6 +6026,9 @@ NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
 /* Resolve a physical page to its owning shadow allocation without copying, so
  * the caller can group consecutive pages into one batched copy.
  * STATUS_NOT_FOUND means the page is a direct leaf. */
+NTSTATUS AgxwFindAllocationShadowPhysicalLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
+    AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
 NTSTATUS AgxwLookupAllocationShadowPhysicalLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress,
     AGXW_ALLOCATION **AllocationOut, SIZE_T *PageIndexOut);
@@ -6407,6 +6446,11 @@ NTSTATUS AgxwExecuteCddPresentResident(
     _In_ const RECT *DestinationRect,
     _In_ UINT Color,
     _In_ BOOLEAN ColorFill);
+NTSTATUS AgxwExecuteUserBltPresent(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE ProcessHandle,
+    _In_ uint32_t VmId,
+    _Inout_ PAGXW_CDD_DMA_PRIVATE Record);
 ULONG AgxwDescribeDisplayAllocationRefusal(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationNeedsSnapshot(PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
@@ -6842,6 +6886,23 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
     uint64_t PhysicalAddress,
     SIZE_T Length,
     _Out_ uint64_t *CpuCookie);
+PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowByHardwareCpuLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    uint64_t HardwareCpu);
+NTSTATUS AgxwFlushDirectWbCleanBatchLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(Count) const uint64_t *PhysicalPages,
+    ULONG Count);
+static __forceinline BOOLEAN AgxwDirectWbMarkTestLocked(
+    _In_opt_ const AGXW_PAGE_TABLE_SHADOW *Twin,
+    ULONG Index)
+{
+    if (Twin == NULL)
+        return FALSE;
+    return agxw_direct_wb_mark_test(&Twin->DirectWb, (uint32_t)Index) != 0
+               ? TRUE
+               : FALSE;
+}
 
 /* AppleAgxWddmDevice.c -- one WDDM device per real user UAT context. */
 NTSTATUS AgxwCreateDevice(_In_ HANDLE hAdapter,
