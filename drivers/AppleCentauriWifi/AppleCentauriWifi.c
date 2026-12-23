@@ -1247,6 +1247,7 @@ NTSTATUS WifiExit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Target) {
     WifiStopMark(w, 0x13);
     if (Target == WdfPowerDeviceD3 &&
         WdfDeviceGetSystemPowerAction(Device) != PowerActionHibernate &&
+        WdfDeviceGetSystemPowerAction(Device) != PowerActionShutdownOff &&
         w->Ready && !w->Bus.Faulted) {
         /* Warm S0ix: timers are stopped so DRIPS is clean, while N1 stays live. */
         w->WarmSuspended = TRUE;

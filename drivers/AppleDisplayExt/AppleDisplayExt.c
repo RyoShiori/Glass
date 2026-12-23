@@ -400,7 +400,7 @@ typedef struct _DISPEXT_CONTEXT {
     volatile LONG DisplayOff;
     PVOID    DisplayStateHandle;
     BOOLEAN  ParkedForSleep;      /* D0Exit to D3 stopped the worker; D0Entry restarts it */
-    BOOLEAN  ParkedForHibernate;  /* D0Exit observed PowerActionHibernate */
+    BOOLEAN  ParkedForHibernate;  /* D0Exit observed a hibernate or a Fast Startup shutdown */
 
     /* Public telemetry snapshot */
     APPLE_DISPEXT_STATUS Status;
@@ -5178,7 +5178,8 @@ static NTSTATUS DispExtEvtDeviceD0Exit(
     if (TargetState == WdfPowerDeviceD3 && Ctx->WorkerThread != NULL) {
         DispExtStopWorker(Ctx);
         Ctx->ParkedForHibernate =
-            (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
+            (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
+             WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff);
         Ctx->ParkedForSleep = TRUE;
     }
     return STATUS_SUCCESS;
