@@ -33,6 +33,7 @@ AppleAdtAuraEl2PaFromMmfr0(uint64_t mmfr0)
 #define APPLE_ADT_MAP_BYTES_M1       0x60000u /* 384 KiB (M1 / T8103) */
 #define APPLE_ADT_MAP_BYTES_DEFAULT  0x7C000u /* 496 KiB (compact SoCs) */
 #define APPLE_ADT_MAP_BYTES_LARGE    0x98000u /* 608 KiB (Max/Pro SoCs) */
+#define APPLE_ADT_MAP_BYTES_T6050    0xB8000u /* 736 KiB (T6050 / M5 Pro ADT) */
 #define APPLE_ADT_MAX_DAPF_RANGES    16u
 #define APPLE_ADT_MAX_DEPTH          16u
 
@@ -83,6 +84,8 @@ typedef struct _APPLE_ADT_INFO {
     uint8_t Pad0;
     uint8_t WifiMac[6];
     uint8_t Pad1[2];
+
+    char TargetType[16];
 } APPLE_ADT_INFO;
 
 static __inline uint32_t
@@ -173,8 +176,9 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6031u:
     case 0x6034u:
     case 0x6041u:
-    case 0x6050u:
         return APPLE_ADT_MAP_BYTES_LARGE;
+    case 0x6050u:
+        return APPLE_ADT_MAP_BYTES_T6050;
     default:
         return APPLE_ADT_MAP_BYTES_DEFAULT;
     }
@@ -612,6 +616,21 @@ AppleAdtInfoCallback(
                      (AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp") ||
                       AppleAdtStrEq(nodeName, nodeNameLen, "dart-isp0")));
 
+    if (depth == 0u && AppleAdtStrEq(pName, 32u, "target-type") && pSize > 0u &&
+        info->TargetType[0] == '\0') {
+        uint32_t out = 0u;
+        for (uint32_t i = 0u; i < pSize && out + 1u < sizeof(info->TargetType); ++i) {
+            uint8_t ch = val[i];
+            if (ch == 0u)
+                break;
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (uint8_t)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                ch == '-' || ch == '_')
+                info->TargetType[out++] = (char)ch;
+        }
+        info->TargetType[out] = '\0';
+    }
     if (isChosen && pSize == 6u && (rawSize & 0x80000000u) == 0u) {
         uint8_t allZero = (uint8_t)(val[0] | val[1] | val[2] | val[3] | val[4] | val[5]);
         uint8_t allFf   = (uint8_t)(val[0] & val[1] & val[2] & val[3] & val[4] & val[5]);
