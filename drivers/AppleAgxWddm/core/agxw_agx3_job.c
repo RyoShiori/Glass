@@ -2608,7 +2608,8 @@ static int install(struct agxw_g17_job *j)
     snapshot(j, AGXW_G17_JOB_SNAP_BEFORE_INSTALL);
     {
         const uint32_t *pr = t->progress[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
-        const uint64_t(*slot)[5] = t->registration[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
+        const uint64_t(*slot)[5] =
+            (const uint64_t(*)[5])t->registration[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
         const uint64_t *ptr = t->scheduler_pointer[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
         const uint64_t *ctl = t->control[AGXW_G17_JOB_SNAP_BEFORE_INSTALL];
         if (!same3(t->outer[AGXW_G17_JOB_SNAP_BEFORE_INSTALL], start) ||
@@ -6302,7 +6303,9 @@ static int build_cold(struct agxw_g17_job *j, const void *payload, size_t bytes)
     umad[1] = (uint64_t)UNIT_COUNT << 32;
     umad[2] = ((uint64_t)DIRECTORY_ENTRIES << 32) | UNIT_COUNT;
     umad[3] = 0;
-    j->published = j->trace.published = j->trace.retained = 1;
+    j->trace.retained = 1u;
+    j->trace.published = 1u;
+    j->published = 1u;
     write_slots(j, NULL, umad);
     agxw_g17_boot_invalidate(j->boot);
     barrier(j);

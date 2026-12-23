@@ -1128,7 +1128,7 @@ static const struct asi_dcp_h17g_client_ops client_ops = {
 
 static int advertised(const struct ntasi_rtkit_runtime *rt, uint8_t endpoint)
 {
-    return (rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u;
+    return (int)((rt->advertised_endpoints[endpoint / 32u] >> (endpoint % 32u)) & 1u);
 }
 
 int asi_direct_session_init(struct asi_direct_session *session,

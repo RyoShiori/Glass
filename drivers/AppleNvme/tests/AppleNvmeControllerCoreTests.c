@@ -876,7 +876,7 @@ static void test_async_multi_tag_batch_drain(void)
     check(drained == 4, "batch drain consumes all 4 ready CQEs");
     for (size_t i = 0; i < 4; ++i) {
         check(out[i].tag == order[i], "drained CQE preserves tag order");
-        check(out[i].result == 0x1000 + order[i], "drained CQE preserves result");
+        check(out[i].result == UINT64_C(0x1000) + order[i], "drained CQE preserves result");
         if (i == 2)
             check(ntasi_ans_cqe_code(out[i].status) == 0x04u,
                   "drained CQE preserves non-zero status code");

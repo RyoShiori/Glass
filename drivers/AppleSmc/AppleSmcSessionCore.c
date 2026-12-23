@@ -547,11 +547,12 @@ int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
 int ntasi_smc_session_read(struct ntasi_smc_session *session,
                            uint32_t key, uint8_t size, uint8_t *out)
 {
+    unsigned int transfer_size = size;
     uint64_t result;
     int status;
 
-    if (session == NULL || out == NULL || size == 0 ||
-        size > NTASI_SMC_MAX_XFER)
+    if (session == NULL || out == NULL || transfer_size == 0u ||
+        transfer_size > NTASI_SMC_MAX_XFER)
         return NTASI_SMC_SESSION_ERR_ARGUMENT;
 
     status = smc_command(session, ntasi_smc_build_read_key(key, size),
