@@ -2146,24 +2146,6 @@ AllocateControllerMemory(
         Adapter, NTASI_ANS_IDENTIFY_DATA_SIZE, NTASI_ANS_DATA_ALIGN,
         &physical);
     Adapter->BlockDevice.dma_address = physical;
-    Adapter->DumpBounceBuffer = NULL;
-    Adapter->DumpBounceDma = 0;
-    Adapter->DumpBounceSize = 0;
-    if (Adapter->CrashDumpMode && Adapter->Pool.Size > APPLE_NVME_DUMP_POOL_SIZE) {
-        static const ULONG candidates[] = { 256u * 1024u, 128u * 1024u, 64u * 1024u };
-        for (ULONG i = 0; i < RTL_NUMBER_OF(candidates); ++i) {
-            if (Adapter->Pool.Size - Adapter->Pool.Offset >= candidates[i] + NTASI_ANS_DATA_ALIGN) {
-                physical = 0;
-                Adapter->DumpBounceBuffer = PoolAllocate(
-                    Adapter, candidates[i], NTASI_ANS_DATA_ALIGN, &physical);
-                if (Adapter->DumpBounceBuffer != NULL) {
-                    Adapter->DumpBounceDma = physical;
-                    Adapter->DumpBounceSize = candidates[i];
-                    break;
-                }
-            }
-        }
-    }
 
     if (Adapter->AdminMemory.commands == NULL ||
         Adapter->AdminMemory.completions == NULL ||
@@ -2229,29 +2211,6 @@ DumpRegionAlreadyPermitted(
  * are frozen.  This copy admits its reserved DumpRegion through SART, replaces
  * the controller queues, and identifies the same namespace synchronously.
  */
-static void
-DumpPollService(void *Context)
-{
-    PAPPLE_NVME_ADAPTER adapter = Context;
-    struct ntasi_asc_message msg;
-
-    /* Drain any unsolicited ANS I2A mailbox messages (e.g. OSLOG/syslog)
-     * during multi-GB hiberfil.sys dump writes so the I2A FIFO never stalls
-     * ANS, echoing OSLOG counters as T8142 firmware expects. */
-    if (adapter != NULL && adapter->Asc.ops.mailbox_read32 != NULL) {
-        for (unsigned int i = 0; i < 8u; ++i) {
-            if (ntasi_asc_receive(&adapter->Asc, &msg) != NTASI_ASC_OK)
-                break;
-            if (msg.endpoint == NTASI_RTKIT_EP_OSLOG) {
-                uint32_t type = (uint32_t)((msg.payload >> 56) & 0xffu);
-                if (type == 1u || type == 3u || type == 4u || type == 5u)
-                    (void)ntasi_asc_send(&adapter->Asc, &msg);
-            }
-        }
-    }
-    PollPause(Context);
-}
-
 static BOOLEAN
 StartCrashDumpHardware(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
@@ -2269,15 +2228,12 @@ StartCrashDumpHardware(
         .write32 = NvmeWrite32,
         .dma_read_barrier = DmaBarrier,
         .dma_write_barrier = DmaBarrier,
-        /* Drain I2A FIFO and stall 1 us per poll in dump mode so multi-GB
-         * hiberfil.sys writes never stall ANS or collapse APPLE_NVME_POLL_LIMIT. */
-        .service = DumpPollService,
+        /* No RTKit service or interrupt synchronization exists in dump I/O. */
+        .service = NULL,
         .synchronize = NULL,
     };
     int status;
 
-    /* SART requires page-aligned sizes; round down if Windows passed a tail. */
-    Adapter->Pool.Size &= ~(NTASI_SART_PAGE_SIZE - 1u);
     Adapter->Pool.Offset = 0;
     Adapter->Fatal = FALSE;
     Adapter->Stopping = FALSE;
@@ -4691,14 +4647,12 @@ AppleNvmeHwFindAdapter(
                     (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
             return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
         }
-        ULONG markLen = ConfigInfo->DumpRegion.Length > APPLE_NVME_DUMP_POOL_REQUEST ?
-                        APPLE_NVME_DUMP_POOL_REQUEST : ConfigInfo->DumpRegion.Length;
         storStatus = StorPortMarkDumpMemory(
             adapter, ConfigInfo->DumpRegion.VirtualBase,
-            markLen, 0);
+            APPLE_NVME_DUMP_POOL_SIZE, 0);
         ANS_LOG("dump mark: StorPortMarkDumpMemory=%lu base=%p length=%lu\n",
                 storStatus, ConfigInfo->DumpRegion.VirtualBase,
-                markLen);
+                (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
         return RecordFindAdapterResult(
             adapter, storStatus == STOR_STATUS_SUCCESS ? SP_RETURN_FOUND :
                                                         SP_RETURN_ERROR);
@@ -4836,16 +4790,13 @@ AppleNvmeHwFindAdapter(
                     (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
             return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
         }
-        ULONG dumpLen = ConfigInfo->DumpRegion.Length > APPLE_NVME_DUMP_POOL_REQUEST ?
-                        APPLE_NVME_DUMP_POOL_REQUEST : ConfigInfo->DumpRegion.Length;
         adapter->Pool.Base = ConfigInfo->DumpRegion.VirtualBase;
-        adapter->Pool.Size = dumpLen;
+        adapter->Pool.Size = APPLE_NVME_DUMP_POOL_SIZE;
         physical = ConfigInfo->DumpRegion.PhysicalBase;
         contiguousLength = ConfigInfo->DumpRegion.Length;
     } else {
-        /* Reserve enough for controller queues plus a multi-block hiber bounce buffer when
-         * StorPort allows it; dump init still succeeds with APPLE_NVME_DUMP_POOL_SIZE (128 KiB). */
-        ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_REQUEST;
+        /* Reserve this now; crash StorPort returns it as DumpRegion later. */
+        ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;
         /*
          * Hand the LBA fence and the opt-in to the hiber/resume copies.  They
          * run above PASSIVE_LEVEL and cannot read the registry, and nothing
@@ -5602,46 +5553,7 @@ Bounce:
             DrainAsyncIo(Adapter, TRUE);
             pausedAsync = TRUE;
         }
-        ULONG bounceBlockSize = Adapter->BlockDevice.media.block_size;
-        if (Adapter->DumpBounceBuffer != NULL && bounceBlockSize != 0u &&
-            Adapter->DumpBounceSize >= bounceBlockSize) {
-            ULONG maxBlocks = Adapter->DumpBounceSize / bounceBlockSize;
-            ULONG doneBlocks = 0;
-            PUCHAR host = (PUCHAR)bounceBuffer;
-            status = NTASI_ANS_BLOCK_OK;
-            while (doneBlocks < Blocks && status == NTASI_ANS_BLOCK_OK) {
-                ULONG chunk = Blocks - doneBlocks;
-                ULONG chunkBytes;
-                struct ntasi_ans_dma_segment seg;
-                if (chunk > maxBlocks)
-                    chunk = maxBlocks;
-                chunkBytes = chunk * bounceBlockSize;
-                if (Write)
-                    RtlCopyMemory(Adapter->DumpBounceBuffer,
-                                  host + (SIZE_T)doneBlocks * bounceBlockSize, chunkBytes);
-                seg.address = Adapter->DumpBounceDma;
-                seg.length = chunkBytes;
-                if (ntasi_ans_prp_build(&seg, 1u, chunkBytes, Adapter->PrpLists,
-                                        APPLE_NVME_PRP_LIST_PAGES, &mapping) != NTASI_ANS_PRP_OK) {
-                    status = NTASI_ANS_BLOCK_ERR_BUFFER;
-                    break;
-                }
-                ntasi_ans_cmd_rw(&command,
-                                 Write ? NTASI_ANS_CMD_WRITE : NTASI_ANS_CMD_READ,
-                                 Adapter->BlockDevice.media.nsid, Lba + doneBlocks,
-                                 (chunk - 1u) | (Fua ? NVME_CDW12_FUA : 0u),
-                                 mapping.prp1, mapping.prp2);
-                status = ntasi_ans_controller_execute(
-                    &Adapter->Controller, &Adapter->Controller.io, &command,
-                    Write ? NTASI_ANS_DMA_TO_DEVICE : NTASI_ANS_DMA_FROM_DEVICE, NULL);
-                if (status == NTASI_ANS_CONTROLLER_OK && !Write)
-                    RtlCopyMemory(host + (SIZE_T)doneBlocks * bounceBlockSize,
-                                  Adapter->DumpBounceBuffer, chunkBytes);
-                doneBlocks += chunk;
-            }
-            if (status == NTASI_ANS_BLOCK_OK && Write && Fua)
-                status = ntasi_ans_block_flush(&Adapter->BlockDevice);
-        } else if (Write) {
+        if (Write) {
             status = ntasi_ans_block_write(&Adapter->BlockDevice, Lba, Blocks,
                                            bounceBuffer,
                                            Srb->DataTransferLength);
