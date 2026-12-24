@@ -1748,7 +1748,9 @@ static NTSTATUS AppleDisplayIomfbSetPower(
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: IOMFB A472 power=%u core=%d result=%08lx\n",
                Power ? 1u : 0u, CoreStatus, FirmwareResult);
-    if (CoreStatus == ASI_DCP_IOMFB_OK)
+    /* MEASURED on J416s: 0 for both off and on. Anything else is a refusal,
+     * and the caller must not record the panel as off. */
+    if (CoreStatus == ASI_DCP_IOMFB_OK && FirmwareResult == 0u)
         return STATUS_SUCCESS;
     return Platform->Dcpep.channel_dirty != 0u ? STATUS_IO_TIMEOUT
                                                : STATUS_DEVICE_PROTOCOL_ERROR;
