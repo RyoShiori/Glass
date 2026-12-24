@@ -308,6 +308,16 @@ static VOID AgxwDisplayReleaseCompletionSlot(
     (VOID)InterlockedExchange(&Slot->Busy, 0);
 }
 
+/* The cookie rule for a finished flip, however it finishes: content-promised
+ * flags, or any SetVidPnSourceAddress present on the J813 unified owner. */
+static BOOLEAN AgxwDisplayFlipHasCookie(
+    _In_ PAGXW_ADAPTER Adapter, _In_ ULONG Flags)
+{
+    return (Flags & AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
+        (AgxwIsUnifiedOwner(Adapter) &&
+         (Flags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u);
+}
+
 #if AGXW_FLIP_DROPS_ENABLED
 /* ------------------------------------------------------------------------
  * Compiled only with AGXW_FLIP_DROPS_ENABLED (AppleAgxWddmFlipSwitch.h; off
@@ -346,16 +356,6 @@ static VOID AgxwDisplayReleaseCompletionSlot(
  * dxgkrnl and its DPC only. The DDI side runs at DIRQL: interlocked
  * operations only.
  * ------------------------------------------------------------------------ */
-
-/* The completion drain's cookie rule, for a drop: content-promised flags, or
- * any SetVidPnSourceAddress present on the J813 unified owner. */
-static BOOLEAN AgxwDisplayFlipDropHasCookie(
-    _In_ PAGXW_ADAPTER Adapter, _In_ ULONG Flags)
-{
-    return (Flags & AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-        (AgxwIsUnifiedOwner(Adapter) &&
-         (Flags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u);
-}
 
 /* The producers' exclusion: the flip DDIs (DIRQL; dxgkrnl calls them for the
  * one source one at a time, so this never spins in practice) and the clear
@@ -474,7 +474,7 @@ static NTSTATUS AgxwDisplayFlipDrop(
     if (MpoState != NULL && MpoState->Kind != AGXW_DISPLAY_MPO_NONE &&
         !MpoState->Enabled)
         entry_flags |= AGXW_FLIP_DROP_ENTRY_PLANE_OFF;
-    else if (AgxwDisplayFlipDropHasCookie(Adapter, Flags))
+    else if (AgxwDisplayFlipHasCookie(Adapter, Flags))
         entry_flags |= AGXW_FLIP_DROP_ENTRY_COOKIE;
     if ((entry_flags & (AGXW_FLIP_DROP_ENTRY_COOKIE |
                         AGXW_FLIP_DROP_ENTRY_PLANE_OFF)) == 0u &&
@@ -4109,13 +4109,11 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
              * its flags; a blt re-present or plane-off is never marked and
              * leaves the cookie on the last address set's primary. Other
              * owners keep the flag test alone. */
-            if (((ULONG)InterlockedCompareExchange(
-                     &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
-                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-                (AgxwIsUnifiedOwner(Adapter) &&
-                 ((ULONG)InterlockedCompareExchange(
-                      &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
-                  AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u)) {
+            if (AgxwDisplayFlipHasCookie(
+                    Adapter,
+                    (ULONG)InterlockedCompareExchange(
+                        &Adapter->DisplayPendingPresentSetAddressFlags, 0,
+                        0))) {
                 (VOID)InterlockedExchange64(
                     &Adapter->DisplayFlipDisplayedAddress,
                     Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
@@ -5744,8 +5742,8 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipCompletedGeneration,
                             (LONG64)generation);
-                        if ((set_address_flags &
-                             AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u) {
+                        if (AgxwDisplayFlipHasCookie(adapter,
+                                                     set_address_flags)) {
                             (VOID)InterlockedExchange64(
                                 &adapter->DisplayFlipDisplayedAddress,
                                 address.QuadPart);
