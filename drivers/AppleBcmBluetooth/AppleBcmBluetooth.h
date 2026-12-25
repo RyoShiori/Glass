@@ -7,6 +7,7 @@
 #include <bthxddi.h>
 
 #include "AppleBcmBluetoothCore.h"
+#include "AppleBcmBtHfpCore.h"
 #include "../AppleBcmCommon/AppleBcmRing.h"
 #include "../AppleBcmCommon/AppleBcmInterruptDiag.h"
 
@@ -106,6 +107,12 @@
  * burst four times deeper than the one that was already dropping frames.
  */
 #define APPLE_BCM_BT_INBOUND_QUEUE_DEPTH 33u /* AppleBcmRing usable = 32 */
+#define APPLE_BCM_BT_SCO_RX_RING_DEPTH   32u /* power of two */
+
+typedef struct _APPLE_BCM_BT_SCO_RX_FRAME {
+    uint16_t Length;
+    uint8_t Data[APPLE_BCM_BT_SCO_FOOTER_SIZE];
+} APPLE_BCM_BT_SCO_RX_FRAME;
 
 typedef struct _APPLE_BCM_BT_INBOUND_FRAME {
     uint16_t Length;
@@ -692,6 +699,41 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG BarGateClosed;
     BOOLEAN SuspendedByD0Exit;
     BOOLEAN ColdS4ResumePending;
+
+    /* Native Bluetooth HFP / SCO-bypass audio state. */
+    PVOID HfpState;
+    APPLE_BCM_BT_SCO_LINK_STATE ScoLink;
+    APPLE_BCM_BT_SCO_HOST_CONFIG ScoHostConfig;
+    volatile LONG ScoRoutingConfigured;
+    volatile LONG ScoOutboundFrames;
+    volatile LONG ScoOutboundErrors;
+    volatile LONG Sco043dCount;
+    UCHAR ScoLast043d[64];
+    ULONG ScoLast043dLen;
+    volatile LONG Sco2cCount;
+    UCHAR ScoLast2c[24];
+    ULONG ScoLast2cLen;
+    volatile LONG ScoDiscCount;
+    volatile LONG ScoLastDiscHandle;
+    volatile LONG ScoLastDiscReason;
+    volatile LONG AnyDiscCount;
+    volatile LONG AnyLastDiscHandle;
+    volatile LONG AnyLastDiscReason;
+    volatile LONG HostDiscCount;
+    volatile LONG HostLastDiscHandle;
+    volatile LONG HostLastDiscReason;
+    volatile LONG VendorEvtCount;
+    UCHAR LastVendorEvt[32];
+    ULONG LastVendorEvtLen;
+    volatile LONG NocpCount;
+    UCHAR LastNocp[16];
+    ULONG LastNocpLen;
+    volatile LONG ScoLastRxLen;
+    UCHAR ScoLastRxSample[20];
+    ULONG ScoLastRxSampleLen;
+    APPLE_BCM_BT_SCO_RX_FRAME ScoRxRing[APPLE_BCM_BT_SCO_RX_RING_DEPTH];
+    ULONG ScoRxHead;
+    ULONG ScoRxTail;
 
     APPLE_BCM_BT_TELEMETRY_RECORD Telemetry;
 } APPLE_BCM_BT_DEVICE_CONTEXT, *PAPPLE_BCM_BT_DEVICE_CONTEXT;
