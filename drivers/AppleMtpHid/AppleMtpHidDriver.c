@@ -4352,12 +4352,15 @@ AppleMtpEvtD0Exit(
     uint32_t mask;
     KIRQL oldIrql;
     ULONG index;
+    POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
 
     InterlockedExchange(&context->Active, 0);
+    /* A Fast Startup shutdown hibernates the kernel under the shutdown
+     * action, and the coprocessor loses power just the same. */
     InterlockedExchange(
         &context->PowerLossPossible,
         TargetState == WdfPowerDeviceD3 &&
-        WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate);
+        (action == PowerActionHibernate || action == PowerActionShutdownOff));
     (void)WdfTimerStop(context->OperationTimer, TRUE);
     (void)WdfTimerStop(context->PrecisionDimensionsTimer, TRUE);
     if (context->TransportKind == AppleMtpTransportDockChannel) {

@@ -4240,7 +4240,8 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     WdfWaitLockRelease(ctx->Lock);
     ctx->HibernateExit =
         (TargetState == WdfPowerDeviceD3 &&
-         WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate) ? TRUE : FALSE;
+         (WdfDeviceGetSystemPowerAction(Device) == PowerActionHibernate ||
+          WdfDeviceGetSystemPowerAction(Device) == PowerActionShutdownOff)) ? TRUE : FALSE;
     return STATUS_SUCCESS;
 }
 

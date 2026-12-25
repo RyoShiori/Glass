@@ -1136,7 +1136,20 @@ enum agxw_g17_ddi_reason {
     /* SERVICE: the GPU had lost its power while suspended (hibernation) and
      * its firmware was started again; status = the result, where = what showed
      * the loss (AGXW_G17_POWER_LOST_*), detail = microseconds. */
-    AGXW_G17_REASON_COLD_RESTART = 54
+    AGXW_G17_REASON_COLD_RESTART = 54,
+    /* 55 is kept free for the restart after a SoC sleep. */
+    /* SERVICE: AppleDisplay refused to unmap a destroyed surface, which keeps
+     * its memory; status = the refusal, where = surfaces left, detail = the
+     * display's surface handle. */
+    AGXW_G17_REASON_SURFACE_KEPT = 56,
+    /* JOB_SUBMIT: the first job after a COLD_RESTART; where = the PMP
+     * handshake was done | (busy level sent << 1) | (fragment work << 2),
+     * detail = microseconds since the restart. */
+    AGXW_G17_REASON_COLD_FIRST_JOB = 57,
+    /* SERVICE: the PMP answered the GPU handshake after a COLD_RESTART;
+     * status = the call, where = its result, detail = microseconds since the
+     * restart. */
+    AGXW_G17_REASON_COLD_PMP = 58
 };
 /* AGXW_G17_REASON_DIRECT_PRIMARY_BUSY sites (where[11:10]). */
 enum agxw_g17_direct_primary_site {
