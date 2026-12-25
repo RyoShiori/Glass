@@ -56,7 +56,7 @@ EXEMPT = {
 KNOWN_UNREGISTERED = {
     "AppleClk", "AppleDapf", "AppleEfuse",
     "AppleGpio", "AppleI2c", "AppleMesaBio", "ApplePcie", "ApplePmgr",
-    "AppleSio", "AppleSpi3Diag", "AppleSpmi", "AppleTypeC", "AppleUart",
+    "AppleSio", "AppleSpmi", "AppleTypeC", "AppleUart",
     "AppleUsbDwc3", "AppleWdt",
 }
 
