@@ -374,23 +374,10 @@ NTSTATUS AppleMcaGpioSetOutput(PNTASI_MCA_ADAPTER Adapter, ULONG Pin, BOOLEAN Hi
     return AppleMcaGpioSetOutputOn(Adapter, NTASI_MCA_RES_GPIO_AP, Pin, High);
 }
 
-BOOLEAN AppleMcaHeadphoneRouteSafe(PNTASI_MCA_ADAPTER Adapter)
-{
-    const ULONG offset = 0u; /* AP178 is mapped as a single word. */
-    PVOID gpio = Adapter->Mapped[NTASI_MCA_RES_GPIO_AP];
-    ULONG mask = NTASI_MCA_GPIO_MODE_MASK | NTASI_MCA_GPIO_PERIPH_MASK |
-                 NTASI_MCA_GPIO_DATA_MASK;
-    ULONG shutdown = NTASI_MCA_GPIO_MODE_OUTPUT << NTASI_MCA_GPIO_MODE_SHIFT;
-
-    return (BOOLEAN)(Adapter->J316s && Adapter->JackReady && gpio != NULL &&
-                     Adapter->MappedLength[NTASI_MCA_RES_GPIO_AP] >= offset + sizeof(ULONG) &&
-                     (AppleMcaRead32(gpio, offset) & mask) == shutdown);
-}
-
 /* --------------------------------------------------------------- I2C ---- */
 
 #define MCA_I2C_SMSTA_ERROR ((1u << 25) | (1u << 24) | (1u << 23) | \
-                            (1u << 22) | (1u << 21) | (1u << 6))
+                             (1u << 22) | (1u << 21) | (1u << 6))
 #define MCA_I2C_CTL_UNJAM   (1u << 8)
 #define MCA_I2C_CTL_ENABLE  (1u << 11)
 #define MCA_I2C_REG_REV     0x28u
@@ -415,7 +402,7 @@ static NTSTATUS AppleMcaI2cWaitIdle(PVOID base)
     for (;;) {
         ULONG status = AppleMcaRead32(base, NTASI_I2C_REG_SMSTA);
 
-        if ((status & MCA_I2C_SMSTA_ERROR) != 0) {
+        if ((status & MCA_I2C_SMSTA_ERROR) != 0u) {
             AppleMcaWrite32(base, NTASI_I2C_REG_SMSTA, NTASI_I2C_SMSTA_CLEAR_ALL);
             return STATUS_IO_DEVICE_ERROR;
         }
