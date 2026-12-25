@@ -315,6 +315,16 @@ static VOID AgxwDisplayReleaseCompletionSlot(
     (VOID)InterlockedExchange(&Slot->Busy, 0);
 }
 
+/* The cookie rule for a finished flip, however it finishes: content-promised
+ * flags, or any SetVidPnSourceAddress present on the J813 unified owner. */
+static BOOLEAN AgxwDisplayFlipHasCookie(
+    _In_ PAGXW_ADAPTER Adapter, _In_ ULONG Flags)
+{
+    return (Flags & AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
+        (AgxwIsUnifiedOwner(Adapter) &&
+         (Flags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u);
+}
+
 #if AGXW_FLIP_DROPS_ENABLED
 /* ------------------------------------------------------------------------
  * Compiled only with AGXW_FLIP_DROPS_ENABLED (AppleAgxWddmFlipSwitch.h; off
@@ -353,16 +363,6 @@ static VOID AgxwDisplayReleaseCompletionSlot(
  * dxgkrnl and its DPC only. The DDI side runs at DIRQL: interlocked
  * operations only.
  * ------------------------------------------------------------------------ */
-
-/* The completion drain's cookie rule, for a drop: content-promised flags, or
- * any SetVidPnSourceAddress present on the J813 unified owner. */
-static BOOLEAN AgxwDisplayFlipDropHasCookie(
-    _In_ PAGXW_ADAPTER Adapter, _In_ ULONG Flags)
-{
-    return (Flags & AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-        (AgxwIsUnifiedOwner(Adapter) &&
-         (Flags & AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u);
-}
 
 /* The producers' exclusion: the flip DDIs (DIRQL; dxgkrnl calls them for the
  * one source one at a time, so this never spins in practice) and the clear
@@ -481,7 +481,7 @@ static NTSTATUS AgxwDisplayFlipDrop(
     if (MpoState != NULL && MpoState->Kind != AGXW_DISPLAY_MPO_NONE &&
         !MpoState->Enabled)
         entry_flags |= AGXW_FLIP_DROP_ENTRY_PLANE_OFF;
-    else if (AgxwDisplayFlipDropHasCookie(Adapter, Flags))
+    else if (AgxwDisplayFlipHasCookie(Adapter, Flags))
         entry_flags |= AGXW_FLIP_DROP_ENTRY_COOKIE;
     if ((entry_flags & (AGXW_FLIP_DROP_ENTRY_COOKIE |
                         AGXW_FLIP_DROP_ENTRY_PLANE_OFF)) == 0u &&
@@ -4238,13 +4238,11 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
              * its flags; a blt re-present or plane-off is never marked and
              * leaves the cookie on the last address set's primary. Other
              * owners keep the flag test alone. */
-            if (((ULONG)InterlockedCompareExchange(
-                     &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
-                 AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) != 0u ||
-                (AgxwIsUnifiedOwner(Adapter) &&
-                 ((ULONG)InterlockedCompareExchange(
-                      &Adapter->DisplayPendingPresentSetAddressFlags, 0, 0) &
-                  AGXW_DISPLAY_FLIP_FLAG_FROM_SET_ADDRESS) != 0u)) {
+            if (AgxwDisplayFlipHasCookie(
+                    Adapter,
+                    (ULONG)InterlockedCompareExchange(
+                        &Adapter->DisplayPendingPresentSetAddressFlags, 0,
+                        0))) {
                 (VOID)InterlockedExchange64(
                     &Adapter->DisplayFlipDisplayedAddress,
                     Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
@@ -5926,10 +5924,17 @@ static VOID AgxwDisplayFlipWorkerRun(
                          * nowhere visible to land and never will, so there is
                          * nothing left to wait for. No swap is invented, which
                          * is what made 0.1.757's SUCCESS return strand the
-                         * caller and TDR the adapter. The displayed address is
-                         * deliberately NOT touched, because nothing new
-                         * reached the panel and the retirement cookie must
-                         * keep naming what is actually on it. */
+                         * caller and TDR the adapter.
+                         *
+                         * dxgkrnl learns of it only through a vsync, so report
+                         * it as any other retirement: address, typed present
+                         * ID, then an immediate notification, before the next
+                         * flip replaces the address.  MEASURED on J416s: on
+                         * panel wake two flips arrive before the source is
+                         * visible again.  Unreported, dxgkrnl waited 5 s for
+                         * them and reset the GPU (0x117, reason 3).  The
+                         * address is only a cookie; the surface being scanned
+                         * out is DisplayCurrentScanoutSurface. */
                         (VOID)InterlockedIncrement(
                             &adapter->DisplayScanoutCompletionCount);
                         (VOID)InterlockedIncrement(
@@ -5937,6 +5942,17 @@ static VOID AgxwDisplayFlipWorkerRun(
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipCompletedGeneration,
                             (LONG64)generation);
+                        if (AgxwDisplayFlipHasCookie(adapter,
+                                                     set_address_flags)) {
+                            (VOID)InterlockedExchange64(
+                                &adapter->DisplayFlipDisplayedAddress,
+                                address.QuadPart);
+                            (VOID)InterlockedExchange(
+                                &adapter->DisplayFlipDisplayedAddressValid, 1);
+                        }
+                        AgxwDisplayTriggerHardwareVsync(
+                            adapter, AgxwDisplayPublishLatchedMpoState(
+                                         adapter, &mpo_state));
                         /* Retired, so it is NOT deferred.
                          *
                          * Deferring keeps the slot and makes the worker
