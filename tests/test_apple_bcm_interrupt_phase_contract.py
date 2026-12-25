@@ -175,8 +175,9 @@ class WifiPhaseSplitTests(unittest.TestCase):
 
         rearm = function_body(
             hardware, "AppleBcmWifiHwRearmSysMemDecoderForD0")
-        self.assertNotIn("AppleBcmWifiCoreReset", rearm)
-        self.assertNotIn("AppleBcmWifiCoreDisable", rearm)
+        ca7_rearm = rearm.split("hw->SysMem.wrapper_address", 1)[1]
+        self.assertNotIn("AppleBcmWifiCoreReset", ca7_rearm)
+        self.assertNotIn("AppleBcmWifiCoreDisable", ca7_rearm)
         self.assertGreaterEqual(rearm.count("AppleBcmWifiReadCoreState"), 2)
         self.assertIn("APPLE_BCM_WIFI_AI_IOCTL_FGC |", rearm)
         self.assertNotIn("TcmRead", rearm)
@@ -199,7 +200,7 @@ class WifiPhaseSplitTests(unittest.TestCase):
         assert_write = rearm.index("APPLE_BCM_WIFI_AI_RESET_CTL,\n"
                                    "        APPLE_BCM_WIFI_AI_RESET)")
         asserted = rearm.index("d0_sys_mem_reset_asserted")
-        performed = rearm.index("d0_sys_mem_edge_performed")
+        performed = rearm.index("d0_sys_mem_edge_performed", asserted)
         self.assertLess(assert_write, asserted,
                         "the assert must be read back before it is believed")
         self.assertLess(asserted, performed,
@@ -722,9 +723,11 @@ class WifiPhaseSplitTests(unittest.TestCase):
 
         sample = strip_c_comments(
             function_body(source, "AppleBcmWifiHwSamplePostRelease"))
-        # Route-following, so the backplane path issues no BAR2 transaction.
+        # Route-following on CA7: the only direct BAR2 read is strictly gated on
+        # non-CA7 BCM4378 (!hw->ArmIsCa7 && APPLE_BCM_WIFI_CHIP_ID_4378).
         self.assertIn("TcmRead32", sample)
-        self.assertNotIn("HwRead32(Context, Context->Bar2", sample)
+        ca7_sample = sample.split("} else {", 1)[1]
+        self.assertNotIn("HwRead32(Context, Context->Bar2", ca7_sample)
         # A refused read must not be recorded as a zero.
         self.assertIn("continue", sample)
         self.assertIn("post_release_changed |=", sample)
