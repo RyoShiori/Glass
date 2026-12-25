@@ -15,6 +15,7 @@
 #include "AppleTypeC.h"
 #include "../../common/adt/AppleAdtCore.h"
 #include "AppleTypeCDpT8142.h"
+#include "AppleTypeCT6050Phy.h"
 #include "../AppleUsb4/AppleUsb4Ioctl.h"
 #include "../AppleSmcGpio/AppleSmcGpioIoctl.h"
 
@@ -354,13 +355,20 @@ static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6050 = {
     .ParkPipeUnlocked    = FALSE,
     .WakeAndRcalAllModes = TRUE,
     .HasLioaAperture     = TRUE,
-    .Usb2HostVbusForce   = USB2PHY_SIG_VBUS,
-    .SupportsDpAltMode   = TRUE,
-    .DpXbarKind          = AppleTypeCDpXbarT8142,
+    /* J714s eUSB2 repeater host mode (live ADT tunable_USB2PHY_HOST=0x7003): force VBUSDET
+     * (0x03) only and keep USB2 PHY running/out of suspend across plug transitions. */
+    .Usb2HostVbusForce   = 0x03u,
+    .PowerOffUsb2WhenIdle = FALSE,
+    .IsT6050ComboPhy     = TRUE,
+    .SupportsDpAltMode   = FALSE,
+    .DpXbarKind          = AppleTypeCDpXbarNone,
     .DpXbarOffset        = ATC_T8142_DPXBAR_OFFSET,
     .DpXbarState         = { 2u,    4u,    6u,    0u    },
     .HpmBus              = { 0u,    0u,    1u,    0u    },
     .HpmUsid             = { 0x0Cu, 0x0Au, 0x0Cu, 0xFFu },
+    .HasMagSafeHpm       = TRUE,
+    .MagSafeHpmBus       = 0u,
+    .MagSafeHpmUsid      = 0x08u,
 };
 
 static const APPLE_TYPEC_SOC_PROFILE kTypecProfileT6031 = {
@@ -660,6 +668,14 @@ static __forceinline void RegWrite32(volatile uint8_t *Base, uint32_t Off, uint3
     WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Off), Val);
 }
 
+static __forceinline uint64_t RegRead64(volatile uint8_t *Base, uint32_t Off) {
+    return READ_REGISTER_ULONG64((volatile ULONG64 *)(Base + Off));
+}
+
+static __forceinline void RegWrite64(volatile uint8_t *Base, uint32_t Off, uint64_t Val) {
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)(Base + Off), Val);
+}
+
 static __forceinline void RegSet32(volatile uint8_t *Base, uint32_t Off, uint32_t Bits) {
     RegWrite32(Base, Off, RegRead32(Base, Off) | Bits);
 }
@@ -772,7 +788,8 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
                 Ctx->RuntimeProfile.HpmUsid[p] = hwDesc.HpmUsid[p];
             }
         }
-        if ((hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_DP_ALT_MODE) != 0u &&
+        if (!Ctx->RuntimeProfile.IsT6050ComboPhy &&
+            (hwDesc.Flags & AURA_USBC_HW_DESC_FLAG_DP_ALT_MODE) != 0u &&
             (hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT6030 ||
              hwDesc.DpXbarKind == (uint8_t)AppleTypeCDpXbarT8142)) {
             Ctx->RuntimeProfile.SupportsDpAltMode = TRUE;
@@ -800,12 +817,14 @@ static void ValidateHandoff(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
               Ctx->Profile->Name, Ctx->ChipId, Ctx->BoardId, Ctx->GuestPortMask, Ctx->ProxyUsb4PortMask, Ctx->HandoffSections);
 }
 
-static ULONG ApplyHandoffSection(
+static ULONG ApplyHandoffSectionRange(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     uint16_t SectionId,
     uint16_t PortIndex,
     volatile uint8_t *TargetBase,
-    ULONG TargetSpan
+    ULONG TargetSpan,
+    uint32_t RangeLo,
+    uint32_t RangeHi
     )
 {
     if (!Ctx->HandoffValid || TargetBase == NULL || TargetSpan < 4) {
@@ -832,11 +851,25 @@ static ULONG ApplyHandoffSection(
             if ((off & 3u) != 0 || off + 4u > TargetSpan) {
                 continue;
             }
+            if (RangeHi != 0u && (off < RangeLo || off + 4u > RangeHi)) {
+                continue;
+            }
             RegMask32(TargetBase, off, triples[j].Mask, triples[j].Value);
             applied++;
         }
     }
     return applied;
+}
+
+static ULONG ApplyHandoffSection(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    uint16_t SectionId,
+    uint16_t PortIndex,
+    volatile uint8_t *TargetBase,
+    ULONG TargetSpan
+    )
+{
+    return ApplyHandoffSectionRange(Ctx, SectionId, PortIndex, TargetBase, TargetSpan, 0u, 0u);
 }
 
 /* -------------------------------------------------------------------------
@@ -1068,6 +1101,585 @@ static NTSTATUS Ace3Exec4cc(
 }
 
 /* -------------------------------------------------------------------------
+ * T6050 (J714s / Apple M5 Pro) Combo-PHY Backend
+ * ------------------------------------------------------------------------- */
+
+#define T6050_ASC_A2I_CTRL          0x110u
+#define T6050_ASC_I2A_CTRL          0x114u
+#define T6050_ASC_A2I_SEND0         0x800u
+#define T6050_ASC_A2I_SEND1         0x808u
+#define T6050_ASC_I2A_RECV0         0x830u
+#define T6050_ASC_I2A_RECV1         0x838u
+#define T6050_ASC_CTRL_ENABLE       (1u << 0)
+#define T6050_ASC_CTRL_FULL         (1u << 16)
+#define T6050_ASC_CTRL_EMPTY        (1u << 17)
+
+#define T6050_RTKIT_EP_MGMT         0u
+#define T6050_RTKIT_EP_CRASHLOG     1u
+#define T6050_RTKIT_EP_SYSLOG       2u
+#define T6050_RTKIT_EP_DEBUG        3u
+#define T6050_RTKIT_EP_IOREPORT     4u
+#define T6050_RTKIT_EP_OSLOG        8u
+#define T6050_RTKIT_EP_PHY          0x20u
+
+#define T6050_RTKIT_TYPE(m0)        ((uint32_t)(((m0) >> 52) & 0xFFu))
+#define T6050_RTKIT_PREP(t)         (((uint64_t)(t) & 0xFFULL) << 52)
+#define T6050_RTKIT_HELLO           1u
+#define T6050_RTKIT_HELLO_ACK       2u
+#define T6050_RTKIT_START_EP        5u
+#define T6050_RTKIT_IOP_PWR_STATE   6u
+#define T6050_RTKIT_IOP_PWR_ACK     7u
+#define T6050_RTKIT_EPMAP           8u
+#define T6050_RTKIT_AP_PWR_STATE    0xBu
+#define T6050_RTKIT_EPMAP_DONE      (1ULL << 51)
+#define T6050_RTKIT_EPMAP_MORE      (1ULL << 0)
+#define T6050_RTKIT_START_EP_FLAG   (1ULL << 1)
+#define T6050_RTKIT_PWR_OFF         0x000u
+#define T6050_RTKIT_PWR_ON          0x020u
+#define T6050_RTKIT_PWR_INIT        0x220u
+#define T6050_RTKIT_BUF_REQ         1u
+#define T6050_RTKIT_SYSLOG_LOG      5u
+#define T6050_RTKIT_SYSLOG_INIT     8u
+#define T6050_RTKIT_OSLOG_INIT      0x10u
+#define T6050_RTKIT_OSLOG_ACK       0x30u
+
+typedef struct _T6050_IO_CTX {
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx;
+    PAPPLE_TYPEC_PORT_STATE     Port;
+} T6050_IO_CTX;
+
+static volatile uint8_t *T6050BankPtr(PAPPLE_TYPEC_PORT_STATE Port, unsigned int Bank, uint32_t Off, ULONG *OutLen)
+{
+    volatile uint8_t *base = NULL;
+    ULONG len = 0;
+
+    if (Bank == 0u) {
+        base = Port->Usb2Phy;
+        len  = Port->Usb2PhyLen;
+    } else if (Bank == 1u) {
+        base = Port->Usb2Evt;
+        len  = Port->Usb2EvtLen;
+    } else if (Bank == 41u) {
+        base = Port->Axi2af;
+        len  = Port->Axi2afLen;
+    } else if (Bank == 42u) {
+        base = Port->Lioa;
+        len  = Port->LioaLen;
+    } else if (Bank == 44u) {
+        base = Port->Pipe;
+        len  = Port->PipeLen;
+    } else {
+        uint32_t coreOff = AppleTypeCT6050CoreBankOffset(Bank);
+        if (coreOff != 0xFFFFFFFFu && Port->Core != NULL && coreOff < Port->CoreLen) {
+            base = Port->Core + coreOff;
+            len  = Port->CoreLen - coreOff;
+        }
+    }
+
+    if (OutLen != NULL) {
+        *OutLen = len;
+    }
+    if (base == NULL || (Off & 3u) != 0u || Off + 4u > len) {
+        return NULL;
+    }
+    return base + Off;
+}
+
+static unsigned int T6050IoRead(void *Context, unsigned int Bank, unsigned int Offset)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    volatile uint8_t *p = T6050BankPtr(io->Port, Bank, Offset, NULL);
+    return (p != NULL) ? RegRead32(p, 0u) : 0u;
+}
+
+static void T6050IoWrite(void *Context, unsigned int Bank, unsigned int Offset, unsigned int Value)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    volatile uint8_t *p = T6050BankPtr(io->Port, Bank, Offset, NULL);
+    if (p != NULL) {
+        RegWrite32(p, 0u, Value);
+    }
+}
+
+static void T6050FwDrainMailbox(PAPPLE_TYPEC_PORT_STATE Port);
+
+static int T6050IoPoll(void *Context, unsigned int Bank, unsigned int Offset,
+                       unsigned int Mask, unsigned int Value, unsigned int Usec)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    volatile uint8_t *p = T6050BankPtr(io->Port, Bank, Offset, NULL);
+    if (p == NULL) {
+        return -1;
+    }
+    ULONG elapsed = 0u;
+    while (elapsed <= (ULONG)Usec) {
+        if (io->Port->T6050FwRunning) {
+            T6050FwDrainMailbox(io->Port);
+        }
+        if ((RegRead32(p, 0u) & Mask) == Value) {
+            return 0;
+        }
+        DelayUs(10u);
+        elapsed += 10u;
+    }
+    if (io->Port->T6050FwRunning) {
+        T6050FwDrainMailbox(io->Port);
+    }
+    return ((RegRead32(p, 0u) & Mask) == Value) ? 0 : -1;
+}
+
+static void T6050IoDelay(void *Context, unsigned int Usec)
+{
+    UNREFERENCED_PARAMETER(Context);
+    DelayUs((ULONG)Usec);
+}
+
+static void T6050IoPauseNs(void *Context, unsigned int Ns)
+{
+    UNREFERENCED_PARAMETER(Context);
+    DelayUs((Ns + 999u) / 1000u);
+}
+
+static int T6050PmgrSet(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, uint64_t Pa, BOOLEAN Enable)
+{
+    volatile uint8_t *base = NULL;
+    uint32_t off = 0u;
+    uint64_t nubPa = (uint64_t)Ctx->PmgrNubPa.QuadPart;
+    uint64_t atcPa = (uint64_t)Ctx->PmgrAtcPa.QuadPart;
+
+    if (Ctx->PmgrNubBase != NULL && Pa >= nubPa && (Pa - nubPa) + 4ULL <= (uint64_t)Ctx->PmgrNubLen) {
+        base = Ctx->PmgrNubBase;
+        off  = (uint32_t)(Pa - nubPa);
+    } else if (Ctx->PmgrAtcBase != NULL && Pa >= atcPa && (Pa - atcPa) + 4ULL <= (uint64_t)Ctx->PmgrAtcLen) {
+        base = Ctx->PmgrAtcBase;
+        off  = (uint32_t)(Pa - atcPa);
+    } else {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "T6050 PMGR addr 0x%llx outside mapped windows (nub=0x%llx+%lu atc=0x%llx+%lu)\n",
+                  (unsigned long long)Pa, (unsigned long long)nubPa, Ctx->PmgrNubLen,
+                  (unsigned long long)atcPa, Ctx->PmgrAtcLen);
+        return -1;
+    }
+
+    uint32_t target = Enable ? 0xFu : 0x0u;
+    uint32_t cur = RegRead32(base, off);
+    if (((cur >> 4) & 0xFu) == target && (cur & 0xFu) == target) {
+        return 0;
+    }
+    /* Match aura/src/pmgr.c: clear AUTO_ENABLE (BIT28), W1C status bits (BIT9|BIT8), and target (3:0). */
+    RegWrite32(base, off, (cur & ~0x1000030Fu) | target);
+    if (!PollReg32(base, off, 0xF0u, target << 4, 10000u)) {
+        TYPEC_LOG(DPFLTR_WARNING_LEVEL, "T6050 PMGR 0x%llx -> 0x%x timeout (val=0x%08x)\n",
+                  (unsigned long long)Pa, target, RegRead32(base, off));
+        return -1;
+    }
+    return 0;
+}
+
+static void T6050EnsurePortDomains(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port)
+{
+    uint32_t p = Port->PortIndex;
+    uint64_t commonPa = AppleTypeCT6050CommonPmgrPa(p);
+    if (commonPa != 0ULL) {
+        (void)T6050PmgrSet(Ctx, commonPa, TRUE);
+    }
+    (void)T6050PmgrSet(Ctx, T6050_PMGR_USB_AON_PA(p), TRUE);
+    (void)T6050PmgrSet(Ctx, T6050_PMGR_USB_PA(p), TRUE);
+}
+
+static int T6050WrapperPower(void *Context, unsigned int On)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    return T6050PmgrSet(io->Ctx, T6050_PMGR_PHYMXWRAP_PA(io->Port->PortIndex), On ? TRUE : FALSE);
+}
+
+static BOOLEAN T6050AscSend(volatile uint8_t *Mbox, uint64_t Msg0, uint32_t Ep)
+{
+    if (!PollReg32(Mbox, T6050_ASC_A2I_CTRL, T6050_ASC_CTRL_FULL, 0u, 200000u)) {
+        return FALSE;
+    }
+    RegWrite64(Mbox, T6050_ASC_A2I_SEND0, Msg0);
+    RegWrite64(Mbox, T6050_ASC_A2I_SEND1, (uint64_t)Ep);
+    return TRUE;
+}
+
+static BOOLEAN T6050AscRecvNow(volatile uint8_t *Mbox, uint64_t *OutMsg0, uint32_t *OutEp)
+{
+    if ((RegRead32(Mbox, T6050_ASC_I2A_CTRL) & T6050_ASC_CTRL_EMPTY) != 0u) {
+        return FALSE;
+    }
+    *OutMsg0 = RegRead64(Mbox, T6050_ASC_I2A_RECV0);
+    *OutEp   = (uint32_t)(RegRead64(Mbox, T6050_ASC_I2A_RECV1) & 0xFFu);
+    return TRUE;
+}
+
+static BOOLEAN T6050AscRecvTimeout(volatile uint8_t *Mbox, uint64_t *OutMsg0, uint32_t *OutEp, ULONG TimeoutUs)
+{
+    ULONG elapsed = 0u;
+    while (elapsed <= TimeoutUs) {
+        if (T6050AscRecvNow(Mbox, OutMsg0, OutEp)) {
+            return TRUE;
+        }
+        ULONG step = (elapsed >= 2000u) ? 1000u : 50u;
+        DelayUs(step);
+        elapsed += step;
+    }
+    return T6050AscRecvNow(Mbox, OutMsg0, OutEp);
+}
+
+static void T6050RtkitServiceMsg(volatile uint8_t *Mbox, uint32_t Ep, uint64_t Msg0)
+{
+    uint32_t mtype = T6050_RTKIT_TYPE(Msg0);
+    if (Ep == T6050_RTKIT_EP_SYSLOG) {
+        if (mtype == T6050_RTKIT_BUF_REQ) {
+            uint64_t iova = Msg0 & 0x3FFFFFFFFFFULL;
+            if (iova >= T6050_ATC_FW_IOVA_BASE &&
+                iova < T6050_ATC_FW_IOVA_BASE + T6050_ATC_FW_DATA_SIZE) {
+                (void)T6050AscSend(Mbox, Msg0, Ep);
+            }
+        } else if (mtype == T6050_RTKIT_SYSLOG_INIT || mtype == T6050_RTKIT_SYSLOG_LOG) {
+            (void)T6050AscSend(Mbox, Msg0, Ep);
+        }
+    } else if (Ep == T6050_RTKIT_EP_CRASHLOG || Ep == T6050_RTKIT_EP_IOREPORT) {
+        if (mtype == T6050_RTKIT_BUF_REQ) {
+            uint64_t iova = Msg0 & 0x3FFFFFFFFFFULL;
+            if (iova >= T6050_ATC_FW_IOVA_BASE &&
+                iova < T6050_ATC_FW_IOVA_BASE + T6050_ATC_FW_DATA_SIZE) {
+                (void)T6050AscSend(Mbox, Msg0, Ep);
+            }
+        } else if (Ep == T6050_RTKIT_EP_IOREPORT && mtype == 8u) {
+            (void)T6050AscSend(Mbox, Msg0, Ep);
+        }
+    } else if (Ep == T6050_RTKIT_EP_OSLOG) {
+        uint32_t osType = (uint32_t)((Msg0 >> 56) & 0xFFu);
+        if (osType == 1u) {
+            uint64_t iova = Msg0 & 0x3FFFFFFFFFFULL;
+            if (iova >= T6050_ATC_FW_IOVA_BASE &&
+                iova < T6050_ATC_FW_IOVA_BASE + T6050_ATC_FW_DATA_SIZE) {
+                (void)T6050AscSend(Mbox, Msg0, Ep);
+            }
+        } else if (mtype == T6050_RTKIT_OSLOG_INIT) {
+            uint64_t ack = (Msg0 & ~(0xFFULL << 52)) | T6050_RTKIT_PREP(T6050_RTKIT_OSLOG_ACK);
+            (void)T6050AscSend(Mbox, ack, Ep);
+        }
+    }
+}
+
+static void T6050FwDrainMailbox(PAPPLE_TYPEC_PORT_STATE Port)
+{
+    if (!Port->T6050FwRunning || Port->Core == NULL || Port->CoreLen < T6050_ATC_MBOX_OFF + 0x1000u) {
+        return;
+    }
+    volatile uint8_t *mbox = Port->Core + T6050_ATC_MBOX_OFF;
+    uint64_t m0 = 0;
+    uint32_t ep = 0;
+    for (int i = 0; i < 64 && T6050AscRecvNow(mbox, &m0, &ep); i++) {
+        if (ep != T6050_RTKIT_EP_MGMT && ep != T6050_RTKIT_EP_PHY) {
+            T6050RtkitServiceMsg(mbox, ep, m0);
+        }
+    }
+}
+
+static int T6050FirmwareCtl(void *Context, unsigned int Start)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    PAPPLE_TYPEC_PORT_STATE port = io->Port;
+    BOOLEAN want = Start ? TRUE : FALSE;
+
+    if (port->Core == NULL ||
+        port->CoreLen < T6050_ATC_MBOX_OFF + 0x1000u ||
+        port->CoreLen < T6050_ATC_FW_DATA_OFF + T6050_ATC_FW_DATA_SIZE) {
+        return -1;
+    }
+    if (port->T6050FwRunning == want) {
+        return 0;
+    }
+
+    volatile uint8_t *fwData = port->Core + T6050_ATC_FW_DATA_OFF;
+    volatile uint8_t *cpuCtrl = port->Core + T6050_ATC_CPU_CTRL_BANK_OFF;
+    volatile uint8_t *mbox = port->Core + T6050_ATC_MBOX_OFF;
+    uint64_t m0 = 0;
+    uint32_t ep = 0;
+
+    if (want) {
+        if (port->T6050FwDataSaved == NULL) {
+            port->T6050FwDataSaved = (uint8_t *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, T6050_ATC_FW_DATA_SIZE, APPLE_TYPEC_TAG);
+            if (port->T6050FwDataSaved == NULL) {
+                return -1;
+            }
+            uint32_t *dst = (uint32_t *)port->T6050FwDataSaved;
+            for (uint32_t off = 0u; off < T6050_ATC_FW_DATA_SIZE; off += 4u) {
+                dst[off >> 2] = RegRead32(fwData, off);
+            }
+        } else {
+            const uint32_t *src = (const uint32_t *)port->T6050FwDataSaved;
+            for (uint32_t off = 0u; off < T6050_ATC_FW_DATA_SIZE; off += 4u) {
+                RegWrite32(fwData, off, src[off >> 2]);
+            }
+        }
+
+        RegSet32(mbox, T6050_ASC_I2A_CTRL, T6050_ASC_CTRL_ENABLE);
+        RegSet32(mbox, T6050_ASC_A2I_CTRL, T6050_ASC_CTRL_ENABLE);
+        RegWrite32(cpuCtrl, T6050_ATC_CPU_CONTROL, T6050_ATC_CPU_RUN);
+
+        if (!T6050AscSend(mbox, T6050_RTKIT_PREP(T6050_RTKIT_IOP_PWR_STATE) | T6050_RTKIT_PWR_INIT,
+                          T6050_RTKIT_EP_MGMT)) {
+            return -1;
+        }
+
+        BOOLEAN gotHello = FALSE;
+        for (int tries = 0; tries < 32; tries++) {
+            if (!T6050AscRecvTimeout(mbox, &m0, &ep, 500000u)) {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6050 PHY RTKit HELLO timeout\n", port->PortIndex);
+                return -1;
+            }
+            if (ep == T6050_RTKIT_EP_MGMT && T6050_RTKIT_TYPE(m0) == T6050_RTKIT_HELLO) {
+                gotHello = TRUE;
+                break;
+            }
+        }
+        if (!gotHello) {
+            return -1;
+        }
+
+        uint32_t maxVer = (uint32_t)((m0 >> 16) & 0xFFFFu);
+        uint32_t wantVer = (maxVer < 12u) ? maxVer : 12u;
+        if (!T6050AscSend(mbox,
+                          T6050_RTKIT_PREP(T6050_RTKIT_HELLO_ACK) |
+                              ((uint64_t)wantVer << 16) | (uint64_t)wantVer,
+                          T6050_RTKIT_EP_MGMT)) {
+            return -1;
+        }
+
+        uint32_t sysMask = 0u;
+        BOOLEAN gotEpmap = FALSE;
+        for (int tries = 0; tries < 16 && !gotEpmap; tries++) {
+            if (!T6050AscRecvTimeout(mbox, &m0, &ep, 500000u)) {
+                return -1;
+            }
+            if (ep != T6050_RTKIT_EP_MGMT || T6050_RTKIT_TYPE(m0) != T6050_RTKIT_EPMAP) {
+                continue;
+            }
+            uint32_t base = (uint32_t)((m0 >> 32) & 0x7u);
+            if (base == 0u) {
+                sysMask |= (uint32_t)(m0 & 0xFFFFFFFFu);
+            }
+            if ((m0 & T6050_RTKIT_EPMAP_DONE) != 0ULL) {
+                gotEpmap = TRUE;
+            }
+            uint64_t reply = T6050_RTKIT_PREP(T6050_RTKIT_EPMAP) |
+                             ((uint64_t)base << 32) |
+                             (gotEpmap ? T6050_RTKIT_EPMAP_DONE : T6050_RTKIT_EPMAP_MORE);
+            if (!T6050AscSend(mbox, reply, T6050_RTKIT_EP_MGMT)) {
+                return -1;
+            }
+        }
+        if (!gotEpmap) {
+            return -1;
+        }
+
+        static const uint32_t kSysEps[] = {
+            T6050_RTKIT_EP_DEBUG, T6050_RTKIT_EP_CRASHLOG, T6050_RTKIT_EP_SYSLOG,
+            T6050_RTKIT_EP_IOREPORT, T6050_RTKIT_EP_OSLOG
+        };
+        for (ULONG i = 0; i < ARRAYSIZE(kSysEps); i++) {
+            if ((sysMask & (1u << kSysEps[i])) != 0u) {
+                uint64_t s = T6050_RTKIT_PREP(T6050_RTKIT_START_EP) |
+                             ((uint64_t)kSysEps[i] << 32) | T6050_RTKIT_START_EP_FLAG;
+                (void)T6050AscSend(mbox, s, T6050_RTKIT_EP_MGMT);
+            }
+        }
+
+        BOOLEAN iopReady = FALSE;
+        for (int tries = 0; tries < 40 && !iopReady; tries++) {
+            if (!T6050AscRecvTimeout(mbox, &m0, &ep, 50000u)) {
+                continue;
+            }
+            if (ep == T6050_RTKIT_EP_MGMT) {
+                if (T6050_RTKIT_TYPE(m0) == T6050_RTKIT_IOP_PWR_ACK &&
+                    (m0 & 0xFFFFu) == T6050_RTKIT_PWR_ON) {
+                    iopReady = TRUE;
+                }
+            } else {
+                T6050RtkitServiceMsg(mbox, ep, m0);
+            }
+        }
+        if (!iopReady) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6050 PHY RTKit IOP ON timeout\n", port->PortIndex);
+            return -1;
+        }
+
+        (void)T6050AscSend(mbox, T6050_RTKIT_PREP(T6050_RTKIT_AP_PWR_STATE) | T6050_RTKIT_PWR_ON,
+                           T6050_RTKIT_EP_MGMT);
+        uint64_t startPhy = T6050_RTKIT_PREP(T6050_RTKIT_START_EP) |
+                            ((uint64_t)T6050_RTKIT_EP_PHY << 32) | T6050_RTKIT_START_EP_FLAG;
+        if (!T6050AscSend(mbox, startPhy, T6050_RTKIT_EP_MGMT)) {
+            return -1;
+        }
+        DelayUs(2000u);
+        T6050FwDrainMailbox(port);
+        port->T6050FwRunning = TRUE;
+        return 0;
+    }
+
+    (void)T6050AscSend(mbox, (1ULL << 56), T6050_RTKIT_EP_PHY);
+    DelayUs(1000u);
+    (void)T6050AscSend(mbox, T6050_RTKIT_PREP(T6050_RTKIT_IOP_PWR_STATE) | T6050_RTKIT_PWR_OFF,
+                       T6050_RTKIT_EP_MGMT);
+    for (int tries = 0; tries < 20; tries++) {
+        if (!T6050AscRecvTimeout(mbox, &m0, &ep, 50000u)) {
+            break;
+        }
+        if (ep == T6050_RTKIT_EP_MGMT &&
+            T6050_RTKIT_TYPE(m0) == T6050_RTKIT_IOP_PWR_ACK &&
+            (m0 & 0xFFFFu) == T6050_RTKIT_PWR_OFF) {
+            break;
+        }
+    }
+    RegWrite32(cpuCtrl, T6050_ATC_CPU_CONTROL, (uint32_t)~T6050_ATC_CPU_RUN);
+    if (port->T6050FwDataSaved != NULL) {
+        const uint32_t *src = (const uint32_t *)port->T6050FwDataSaved;
+        for (uint32_t off = 0u; off < T6050_ATC_FW_DATA_SIZE; off += 4u) {
+            RegWrite32(fwData, off, src[off >> 2]);
+        }
+    }
+    port->T6050FwRunning = FALSE;
+    return 0;
+}
+
+static int T6050ApplyTunable(void *Context, unsigned int Bank, const char *Name)
+{
+    T6050_IO_CTX *io = (T6050_IO_CTX *)Context;
+    PAPPLE_TYPEC_DEVICE_CONTEXT ctx = io->Ctx;
+    PAPPLE_TYPEC_PORT_STATE port = io->Port;
+    uint16_t p = (uint16_t)port->PortIndex;
+    UNREFERENCED_PARAMETER(Bank);
+
+    if (Name == NULL) {
+        return 0;
+    }
+    if (strcmp(Name, "tunable_ATC0AXI2AF") == 0) {
+        (void)ApplyHandoffSection(ctx, AURA_USBC_SEC_ATCPHY_AXI2AF, p, port->Axi2af, port->Axi2afLen);
+    } else if (strcmp(Name, "tunable_ATC0AXI2AF_LIOA") == 0) {
+        if (port->Lioa != NULL) {
+            (void)ApplyHandoffSection(ctx, AURA_USBC_SEC_ATCPHY_LIOA, p, port->Lioa, port->LioaLen);
+        }
+    } else if (strcmp(Name, "tunable_USB2PHY_DFLT") == 0) {
+        (void)ApplyHandoffSection(ctx, AURA_USBC_SEC_ATCPHY_USB2_DFLT, p, port->Usb2Phy, port->Usb2PhyLen);
+    } else if (strcmp(Name, "tunable_USB2PHY_HOST") == 0) {
+        (void)ApplyHandoffSection(ctx, AURA_USBC_SEC_ATCPHY_USB2_HOST, p, port->Usb2Phy, port->Usb2PhyLen);
+    } else if (strcmp(Name, "tunable_ATC_FABRIC") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x244000u, 0x248000u);
+    } else if (strcmp(Name, "tunable_ATC_COMMON_CFG") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x250000u, 0x254000u);
+    } else if (strcmp(Name, "tunable_AUS40CMN_SHM") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x000A00u, 0x000C00u);
+    } else if (strcmp(Name, "tunable_CIO4PLL_CORE") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x003A00u, 0x003C00u);
+    } else if (strcmp(Name, "tunable_LN0_RX_CFG_TX_OF_RXCLK") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x00D000u, 0x00E000u);
+    } else if (strcmp(Name, "tunable_LN1_RX_CFG_TX_OF_RXCLK") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x01D000u, 0x01E000u);
+    } else if (strcmp(Name, "tunable_LN0_RX_EQ_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x00B000u, 0x00C000u);
+    } else if (strcmp(Name, "tunable_LN1_RX_EQ_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_COMMON_B, p, port->Core, port->CoreLen,
+                                       0x01B000u, 0x01C000u);
+    } else if (strcmp(Name, "tunable_AUSPLL_CORE") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_USB, p, port->Core, port->CoreLen,
+                                       0x003200u, 0x003800u);
+    } else if (strcmp(Name, "tunable_UC_REGS_CIO_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, port->Core, port->CoreLen,
+                                       0x000400u, 0x000800u);
+    } else if (strcmp(Name, "tunable_LN0_RX_TOP_CIO_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, port->Core, port->CoreLen,
+                                       0x009000u, 0x00A000u);
+    } else if (strcmp(Name, "tunable_LN1_RX_TOP_CIO_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, port->Core, port->CoreLen,
+                                       0x019000u, 0x01A000u);
+    } else if (strcmp(Name, "tunable_LN0_RX_EQ_CIO_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, port->Core, port->CoreLen,
+                                       0x00B000u, 0x00C000u);
+    } else if (strcmp(Name, "tunable_LN1_RX_EQ_CIO_DFLT") == 0) {
+        (void)ApplyHandoffSectionRange(ctx, AURA_USBC_SEC_ATCPHY_LANE0_CIO, p, port->Core, port->CoreLen,
+                                       0x01B000u, 0x01C000u);
+    }
+    return 0;
+}
+
+static void T6050BuildPlatform(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port,
+                               T6050_IO_CTX *IoCtx, struct apple_t6050_usb_io *IoOps,
+                               struct apple_t6050_usb_platform *Plat)
+{
+    IoCtx->Ctx  = Ctx;
+    IoCtx->Port = Port;
+
+    IoOps->context = IoCtx;
+    IoOps->read    = T6050IoRead;
+    IoOps->write   = T6050IoWrite;
+    IoOps->poll    = T6050IoPoll;
+    IoOps->delay   = T6050IoDelay;
+
+    Plat->io            = IoOps;
+    Plat->context       = IoCtx;
+    Plat->wrapper_power = T6050WrapperPower;
+    Plat->firmware      = T6050FirmwareCtl;
+    Plat->tunable       = T6050ApplyTunable;
+    Plat->pause_ns      = T6050IoPauseNs;
+}
+
+static int T6050QuiesceNoop(void *Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return 0;
+}
+
+static void T6050ComboStop(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port)
+{
+    T6050_IO_CTX ioCtx;
+    struct apple_t6050_usb_io ioOps;
+    struct apple_t6050_usb_platform plat;
+    T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+
+    if (Port->T6050Usb3Prepared) {
+        if (!Port->ProxyUsb4Only && Port->Pipe != NULL) {
+            (void)apple_t6050_usb3_pipe_stop(&ioOps, T6050QuiesceNoop, NULL);
+            Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+        }
+        (void)APPLE_T6050_USB_RUN(&plat, apple_t6050_usb3_shutdown);
+        Port->T6050Usb3Prepared = FALSE;
+    } else if (Port->T6050CioPrepared) {
+        if (!Port->ProxyUsb4Only && Port->Pipe != NULL && Port->PipeState == APPLE_TYPEC_PIPE_USB4) {
+            (void)apple_t6050_usb3_pipe_stop(&ioOps, T6050QuiesceNoop, NULL);
+            Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+        }
+        (void)APPLE_T6050_USB_RUN(&plat, apple_t6050_cio_shutdown);
+        Port->T6050CioPrepared = FALSE;
+    } else if (Port->Core != NULL &&
+               Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+               (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu) {
+        if (!Port->ProxyUsb4Only && Port->Pipe != NULL &&
+            (RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u) != 0x42u) {
+            (void)apple_t6050_usb3_pipe_stop(&ioOps, T6050QuiesceNoop, NULL);
+            Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+        }
+        if (Port->CoreLen >= T6050_ATC_CPU_CTRL_BANK_OFF + T6050_ATC_CPU_CONTROL + 4u &&
+            (RegRead32(Port->Core + T6050_ATC_CPU_CTRL_BANK_OFF, T6050_ATC_CPU_CONTROL) &
+             T6050_ATC_CPU_RUN) != 0u) {
+            Port->T6050FwRunning = TRUE;
+        }
+        (void)APPLE_T6050_USB_RUN(&plat, apple_t6050_usb3_shutdown);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * T8142 (ATCPHY_GENERATION_T8122) PIPEHANDLER & ATCPHY Engine
  * ------------------------------------------------------------------------- */
 
@@ -1103,6 +1715,23 @@ static void PipeEnableDummyPhy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_POR
 static NTSTATUS PipeSwitchToDummy(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, BOOLEAN Lock) {
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        T6050_IO_CTX ioCtx;
+        struct apple_t6050_usb_io ioOps;
+        struct apple_t6050_usb_platform plat;
+        T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+        uint32_t aon = RegRead32(Port->Pipe, PIPE_AON_GEN);
+        int rc = ((aon & 1u) == 0u)
+                     ? apple_t6050_usb3_pipe_cold_dummy(&ioOps)
+                     : apple_t6050_usb3_pipe_stop(&ioOps, T6050QuiesceNoop, NULL);
+        if (rc != 0) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6050 PIPE dummy failed rc=%d (aon=0x%x mux=0x%x)\n",
+                      Port->PortIndex, rc, aon, RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Port->PipeState = APPLE_TYPEC_PIPE_DUMMY;
+        return STATUS_SUCCESS;
     }
     BOOLEAN doLock = Lock && !Ctx->Profile->ParkPipeUnlocked;
     if (!PipeClearStaleLock(Port, 2000)) {
@@ -1198,6 +1827,21 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYP
     if (Port->Pipe == NULL || Port->Core == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        T6050_IO_CTX ioCtx;
+        struct apple_t6050_usb_io ioOps;
+        struct apple_t6050_usb_platform plat;
+        T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+        int rc = apple_t6050_usb3_pipe_switch(&ioOps);
+        if (rc != 0) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6050 PIPE USB3 switch failed rc=%d (aon=0x%x mux=0x%x)\n",
+                      Port->PortIndex, rc, RegRead32(Port->Pipe, PIPE_AON_GEN),
+                      RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+        return STATUS_SUCCESS;
+    }
     if (!PipeClearStaleLock(Port, 2000)) {
         return (NTSTATUS)0xE0000001u;
     }
@@ -1245,6 +1889,21 @@ static NTSTATUS PipeSwitchToUsb3Host(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYP
 static NTSTATUS PipeSwitchToUsb4Routed(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port) {
     if (Port->Pipe == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        T6050_IO_CTX ioCtx;
+        struct apple_t6050_usb_io ioOps;
+        struct apple_t6050_usb_platform plat;
+        T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+        int rc = apple_t6050_usb3_pipe_tunnel(&ioOps);
+        if (rc != 0) {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL, "port%u: T6050 PIPE USB4 tunnel failed rc=%d (aon=0x%x mux=0x%x)\n",
+                      Port->PortIndex, rc, RegRead32(Port->Pipe, PIPE_AON_GEN),
+                      RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Port->PipeState = APPLE_TYPEC_PIPE_USB4;
+        return STATUS_SUCCESS;
     }
     if (!PipeClearStaleLock(Port, 6000)) {
         return STATUS_IO_TIMEOUT;
@@ -1397,6 +2056,206 @@ static void AtcPhyWakeCommonT8122(PAPPLE_TYPEC_PORT_STATE Port) {
     DelayUs(10);
 }
 
+static uint32_t T6050RunSteps(PAPPLE_TYPEC_PORT_STATE Port,
+                              const struct apple_t6050_usb_platform *Plat,
+                              const struct apple_t6050_usb_step *Steps,
+                              unsigned int Count,
+                              const char *Tag)
+{
+    for (unsigned int i = 0u; i < Count; i++) {
+        if (apple_t6050_usb_phy_run(Plat, &Steps[i], 1u) != 0) {
+            uint32_t code = 0xE0500000u | (((uint32_t)i & 0xFFu) << 8) | ((uint32_t)Steps[i].op & 0xFFu);
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL,
+                      "port%u (t6050): %s failed at step=%u op=%u bank=%u off=0x%x code=0x%08x\n",
+                      Port->PortIndex, Tag, i, Steps[i].op, Steps[i].bank, Steps[i].offset, code);
+            return code;
+        }
+    }
+    return 0u;
+}
+
+static void T6050Usb2PortReset(PAPPLE_TYPEC_PORT_STATE Port)
+{
+    if (Port->Usb2Phy == NULL) {
+        return;
+    }
+    /* apple_t6050_usb2_reset.h: bank0+4 bit1 assert, wait 5 ms, release. */
+    RegSet32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+    DelayUs(5000u);
+    RegClear32(Port->Usb2Phy, USB2PHY_CTL, USB2PHY_CTL_PORT_RESET);
+}
+
+static NTSTATUS AtcPhyConfigureModeT6050(
+    PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
+    PAPPLE_TYPEC_PORT_STATE Port,
+    uint32_t Mode,
+    BOOLEAN Flipped
+    )
+{
+    T6050_IO_CTX ioCtx;
+    struct apple_t6050_usb_io ioOps;
+    struct apple_t6050_usb_platform plat;
+    uint32_t prevMode = Port->ActivePhyMode;
+    T6050BuildPlatform(Ctx, Port, &ioCtx, &ioOps, &plat);
+
+    T6050EnsurePortDomains(Ctx, Port);
+
+    if (Mode == APPLE_TYPEC_MODE_OFF) {
+        T6050ComboStop(Ctx, Port);
+        if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL &&
+            Port->T6050Usb2Active && Ctx->Profile->PowerOffUsb2WhenIdle) {
+            (void)apple_t6050_usb2_stop(&plat);
+            Port->T6050Usb2Active = FALSE;
+        }
+        Port->ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): mode=OFF mux=0x%x\n",
+                  Port->PortIndex, Port->Pipe ? RegRead32(Port->Pipe, PIPE_MUX_CTRL) : 0u);
+        return STATUS_SUCCESS;
+    }
+
+    if (!Port->ProxyUsb4Only && Port->Usb2Phy != NULL) {
+        uint32_t usbctl = RegRead32(Port->Usb2Phy, USB2PHY_USBCTL) & 0x7u;
+        uint32_t sig = RegRead32(Port->Usb2Phy, USB2PHY_SIG);
+        uint32_t vbusForce = Ctx->Profile->Usb2HostVbusForce;
+        uint32_t wantSig = USB2PHY_SIG_HOST | vbusForce;
+        if (!Port->T6050Usb2Active ||
+            usbctl != USB2PHY_USBCTL_RUN ||
+            (sig & (USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS)) != wantSig) {
+            RegClear32(Port->Usb2Phy, USB2PHY_SIG, USB2PHY_SIG_VBUS & ~vbusForce);
+            uint32_t usb2Err = T6050RunSteps(Port, &plat, apple_t6050_usb2_host,
+                                             (unsigned int)ARRAYSIZE(apple_t6050_usb2_host),
+                                             "usb2-host");
+            if (usb2Err != 0u) {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                          "port%u (t6050): usb2-host returned 0x%08x\n",
+                          Port->PortIndex, usb2Err);
+            }
+            RegMask32(Port->Usb2Phy, USB2PHY_SIG,
+                      USB2PHY_SIG_HOST | USB2PHY_SIG_VBUS, wantSig);
+            Port->T6050Usb2Active = TRUE;
+        }
+        if (prevMode == APPLE_TYPEC_MODE_OFF || Port->ReconfigCount == 0u) {
+            T6050Usb2PortReset(Port);
+        }
+    }
+
+    if (Mode == APPLE_TYPEC_MODE_USB2) {
+        T6050ComboStop(Ctx, Port);
+        Port->ActivePhyMode = APPLE_TYPEC_MODE_USB2;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): mode=USB2 mux=0x%x\n",
+                  Port->PortIndex, Port->Pipe ? RegRead32(Port->Pipe, PIPE_MUX_CTRL) : 0u);
+        return STATUS_SUCCESS;
+    }
+
+    if (Mode == APPLE_TYPEC_MODE_USB3) {
+        if (!Port->T6050Usb3Prepared && !Port->T6050CioPrepared &&
+            Port->Core != NULL &&
+            Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+            Port->CoreLen >= T6050_ATC_CPU_CTRL_BANK_OFF + T6050_ATC_CPU_CONTROL + 4u &&
+            (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu &&
+            (!Port->ProxyUsb4Only && Port->Pipe != NULL &&
+             (RegRead32(Port->Pipe, PIPE_MUX_CTRL) & 0x73u) == 0x10u) &&
+            (RegRead32(Port->Core + T6050_ATC_CPU_CTRL_BANK_OFF, T6050_ATC_CPU_CONTROL) &
+             T6050_ATC_CPU_RUN) != 0u) {
+            Port->T6050Usb3Prepared = TRUE;
+            Port->T6050FwRunning = TRUE;
+            Port->PipeState = APPLE_TYPEC_PIPE_USB3;
+            Port->ActivePhyMode = Mode;
+            Port->ActiveFlipped = Flipped;
+            Port->ReconfigCount++;
+            Port->LastError = 0;
+            TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): adopted live USB3 PHY session (flip=%u mux=0x%x)\n",
+                      Port->PortIndex, Flipped ? 1u : 0u, RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+            return STATUS_SUCCESS;
+        }
+        T6050ComboStop(Ctx, Port);
+        uint32_t errCode = Flipped
+                               ? T6050RunSteps(Port, &plat, apple_t6050_usb3_init_reverse,
+                                               (unsigned int)ARRAYSIZE(apple_t6050_usb3_init_reverse), "usb3-rev")
+                               : T6050RunSteps(Port, &plat, apple_t6050_usb3_init_normal,
+                                               (unsigned int)ARRAYSIZE(apple_t6050_usb3_init_normal), "usb3-norm");
+        if (errCode != 0u) {
+            uint32_t tnbl = (Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+                             (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu)
+                                ? RegRead32(Port->Core, 0x260u)
+                                : 0u;
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u (t6050): USB3 PHY init failed code=0x%08x (bank2+0x260=0x%x)\n",
+                      Port->PortIndex, errCode, tnbl);
+            Port->LastError = errCode;
+            return (NTSTATUS)errCode;
+        }
+        T6050FwDrainMailbox(Port);
+        Port->T6050Usb3Prepared = TRUE;
+        if (!Port->ProxyUsb4Only && Port->Pipe != NULL) {
+            (void)ApplyHandoffSection(Ctx, AURA_USBC_SEC_DWC3_PIPEHANDLER,
+                                      (uint16_t)Port->PortIndex, Port->Pipe, Port->PipeLen);
+            NTSTATUS st = PipeSwitchToUsb3Host(Ctx, Port);
+            if (!NT_SUCCESS(st)) {
+                TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                          "port%u (t6050): USB3 PHY ready but PIPE switch returned 0x%08x (aon=0x%x mux=0x%x)\n",
+                          Port->PortIndex, st, RegRead32(Port->Pipe, PIPE_AON_GEN),
+                          RegRead32(Port->Pipe, PIPE_MUX_CTRL));
+                Port->LastError = (uint32_t)st;
+                Port->ActivePhyMode = Mode;
+                Port->ActiveFlipped = Flipped;
+                Port->ReconfigCount++;
+                return st;
+            }
+        }
+        Port->ActivePhyMode = Mode;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): mode=USB3 flip=%u mux=0x%x tnbl=0x%x\n",
+                  Port->PortIndex, Flipped ? 1u : 0u,
+                  Port->Pipe ? RegRead32(Port->Pipe, PIPE_MUX_CTRL) : 0u,
+                  RegRead32(Port->Core, 0x260u));
+        return STATUS_SUCCESS;
+    }
+
+    if (Mode == APPLE_TYPEC_MODE_USB4) {
+        T6050ComboStop(Ctx, Port);
+        uint32_t errCode = Flipped
+                               ? T6050RunSteps(Port, &plat, apple_t6050_cio_init_reverse,
+                                               (unsigned int)ARRAYSIZE(apple_t6050_cio_init_reverse), "cio-rev")
+                               : T6050RunSteps(Port, &plat, apple_t6050_cio_init_normal,
+                                               (unsigned int)ARRAYSIZE(apple_t6050_cio_init_normal), "cio-norm");
+        if (errCode != 0u) {
+            uint32_t tnbl = (Port->CoreLen >= T6050_ATC_RESET_OFF + 4u &&
+                             (RegRead32(Port->Core, T6050_ATC_RESET_OFF) & 0xFu) == 0xBu)
+                                ? RegRead32(Port->Core, 0x260u)
+                                : 0u;
+            TYPEC_LOG(DPFLTR_ERROR_LEVEL, "port%u (t6050): CIO PHY init failed code=0x%08x (bank2+0x260=0x%x)\n",
+                      Port->PortIndex, errCode, tnbl);
+            Port->LastError = errCode;
+            return (NTSTATUS)errCode;
+        }
+        T6050FwDrainMailbox(Port);
+        Port->T6050CioPrepared = TRUE;
+        Port->ActivePhyMode = Mode;
+        Port->ActiveFlipped = Flipped;
+        Port->ReconfigCount++;
+        Port->LastError = 0;
+        TYPEC_LOG(DPFLTR_INFO_LEVEL, "port%u (t6050): mode=USB4(CIO) flip=%u mux=0x%x tnbl=0x%x\n",
+                  Port->PortIndex, Flipped ? 1u : 0u,
+                  Port->Pipe ? RegRead32(Port->Pipe, PIPE_MUX_CTRL) : 0u,
+                  RegRead32(Port->Core, 0x260u));
+        return STATUS_SUCCESS;
+    }
+
+    Port->ActivePhyMode = Mode;
+    Port->ActiveFlipped = Flipped;
+    Port->ReconfigCount++;
+    Port->LastError = (uint32_t)STATUS_NOT_SUPPORTED;
+    return STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS AtcPhyConfigureMode(
     PAPPLE_TYPEC_DEVICE_CONTEXT Ctx,
     PAPPLE_TYPEC_PORT_STATE Port,
@@ -1406,6 +2265,10 @@ static NTSTATUS AtcPhyConfigureMode(
 {
     NTSTATUS st;
     uint16_t p = (uint16_t)Port->PortIndex;
+
+    if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+        return AtcPhyConfigureModeT6050(Ctx, Port, Mode, Flipped);
+    }
 
     /* On a proxy-shared USB4-only port, Aura owns USB2PHY, DWC3, and PIPEHANDLER.
      * Never touch USB2 or PIPE; only power/configure the high-speed ACIOPHY core for USB4/TBT. */
@@ -1614,7 +2477,7 @@ static NTSTATUS AtcPhyConfigureMode(
  * Port state polling & hotplug state machine
  * ------------------------------------------------------------------------- */
 
-static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
+static void UpdatePortSnapshot(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
                                uint32_t Status, uint32_t DataStatus,
                                uint32_t PwrStatus, uint32_t ActivePdo,
                                uint32_t Vid, uint32_t Pid)
@@ -1646,10 +2509,22 @@ static void UpdatePortSnapshot(PAPPLE_TYPEC_PORT_STATE Port, uint32_t ModeCc,
     s->ActivePhyMode   = Port->ActivePhyMode;
     s->PipeState       = Port->PipeState;
     if (Port->Core != NULL) {
-        s->RegPowerCtrl = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
-        s->RegLaneMode  = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122);
-        s->RegCrossbar  = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122);
-        s->RegRcal1     = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+        if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+            if (Port->CoreLen >= T6050_ATC_RESET_OFF + 4u) {
+                s->RegPowerCtrl = RegRead32(Port->Core, T6050_ATC_RESET_OFF);
+            }
+            if ((Port->T6050Usb3Prepared || Port->T6050CioPrepared) &&
+                (s->RegPowerCtrl & 0xFu) == 0xBu) {
+                s->RegLaneMode = RegRead32(Port->Core, 0x06Cu);
+                s->RegCrossbar = RegRead32(Port->Core, 0x078u);
+                s->RegRcal1    = RegRead32(Port->Core, 0x260u);
+            }
+        } else {
+            s->RegPowerCtrl = RegRead32(Port->Core, ATCPHY_POWER_CTRL);
+            s->RegLaneMode  = RegRead32(Port->Core, ACIOPHY_LANE_MODE_T8122);
+            s->RegCrossbar  = RegRead32(Port->Core, ACIOPHY_CROSSBAR_T8122);
+            s->RegRcal1     = RegRead32(Port->Core, AUS_COMMON_DIG_RCAL1);
+        }
     }
     if (Port->Pipe != NULL) {
         s->RegPipeMux = RegRead32(Port->Pipe, PIPE_MUX_CTRL);
@@ -2294,7 +3169,7 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     uint32_t prevDpConn = Port->Snapshot.DpConn;
     Port->LastAceStatus     = status;
     Port->LastAceDataStatus = dataStatus;
-    UpdatePortSnapshot(Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
+    UpdatePortSnapshot(Ctx, Port, modeCc, status, dataStatus, pwrStatus, activePdo, vid, pid);
     Port->DpHpdValid = TRUE;
     Port->DpHpdLevel = (Port->Snapshot.DpConn != 0u) ? TRUE : FALSE;
     if (Port->Snapshot.DpConn != prevDpConn) {
@@ -2779,8 +3654,10 @@ NTSTATUS AppleTypeCEvtDevicePrepareHardware(
 
     ctx->SpmiBase[0] = MapMmio(mems[0].u.Memory.Start, mems[0].u.Memory.Length, FALSE);
     ctx->SpmiLen[0]  = mems[0].u.Memory.Length;
+    ctx->PmgrNubPa   = mems[1].u.Memory.Start;
     ctx->PmgrNubBase = MapMmio(mems[1].u.Memory.Start, mems[1].u.Memory.Length, FALSE);
     ctx->PmgrNubLen  = mems[1].u.Memory.Length;
+    ctx->PmgrAtcPa   = mems[2].u.Memory.Start;
     ctx->PmgrAtcBase = MapMmio(mems[2].u.Memory.Start, mems[2].u.Memory.Length, FALSE);
     ctx->PmgrAtcLen  = mems[2].u.Memory.Length;
     ctx->HandoffBase = (uint8_t *)MapMmio(mems[3].u.Memory.Start, mems[3].u.Memory.Length, TRUE);
@@ -3126,6 +4003,14 @@ NTSTATUS AppleTypeCEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resou
             ctx->Ports[p].AdtCmnTunables = NULL;
             ctx->Ports[p].AdtCmnTunableCount = 0u;
         }
+        if (ctx->Ports[p].T6050FwDataSaved != NULL) {
+            ExFreePoolWithTag(ctx->Ports[p].T6050FwDataSaved, APPLE_TYPEC_TAG);
+            ctx->Ports[p].T6050FwDataSaved = NULL;
+        }
+        ctx->Ports[p].T6050Usb2Active   = FALSE;
+        ctx->Ports[p].T6050Usb3Prepared = FALSE;
+        ctx->Ports[p].T6050CioPrepared  = FALSE;
+        ctx->Ports[p].T6050FwRunning    = FALSE;
         ctx->Ports[p].Present = FALSE;
         ctx->Ports[p].FixedHdmi = FALSE;
     }
@@ -3175,6 +4060,14 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         port->HdmiPowerRequested    = FALSE;
         port->Hdmi5vWasOn           = FALSE;
         port->HdmiInitialSettleDone = FALSE;
+        port->T6050Usb2Active       = FALSE;
+        port->T6050Usb3Prepared     = FALSE;
+        port->T6050CioPrepared      = FALSE;
+        port->T6050FwRunning        = FALSE;
+        if (port->T6050FwDataSaved != NULL) {
+            ExFreePoolWithTag(port->T6050FwDataSaved, APPLE_TYPEC_TAG);
+            port->T6050FwDataSaved = NULL;
+        }
         port->Snapshot.ActivePhyMode = APPLE_TYPEC_MODE_OFF;
     }
     Ctx->MagSafePort.HpmAwake = FALSE;
@@ -3186,6 +4079,15 @@ static BOOLEAN DetectHardwareColdResetLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
     for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
         PAPPLE_TYPEC_PORT_STATE port = &Ctx->Ports[p];
         if (!port->Present || port->ActivePhyMode == APPLE_TYPEC_MODE_OFF || port->Core == NULL) {
+            continue;
+        }
+        if (Ctx->Profile != NULL && Ctx->Profile->IsT6050ComboPhy) {
+            if ((port->ActivePhyMode == APPLE_TYPEC_MODE_USB3 ||
+                 port->ActivePhyMode == APPLE_TYPEC_MODE_USB4) &&
+                port->CoreLen >= T6050_ATC_RESET_OFF + 8u &&
+                (RegRead32(port->Core, T6050_ATC_RESET_OFF + 4u) & 0x3u) != 0x3u) {
+                return TRUE;
+            }
             continue;
         }
         if ((RegRead32(port->Core, ATCPHY_MISC) & ATCPHY_MISC_RESET_N) == 0u ||
@@ -3295,6 +4197,14 @@ NTSTATUS AppleTypeCEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Targ
     }
     /* Fence: a hardware IOCTL already past its Stopping check finishes here (README Q4). */
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    if (ctx->Profile != NULL && ctx->Profile->IsT6050ComboPhy) {
+        for (uint32_t p = 0; p < APPLE_TYPEC_MAX_PORTS; p++) {
+            if (ctx->Ports[p].Present) {
+                T6050ComboStop(ctx, &ctx->Ports[p]);
+                ctx->Ports[p].ActivePhyMode = APPLE_TYPEC_MODE_OFF;
+            }
+        }
+    }
     WdfWaitLockAcquire(ctx->DpLock, NULL);
     WdfWaitLockRelease(ctx->DpLock);
     if (TargetState != WdfPowerDeviceD0) {
@@ -3351,19 +4261,25 @@ NTSTATUS AppleTypeCEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     /* Determine how many SPMI interrupts this hardware ID publishes (AURA6038 = 2, AURA8158 = 1). */
     ULONG wantIrqs = 1u;
     {
-        WCHAR hwIdBuf[128];
-        ULONG reqLen = 0;
-        RtlZeroMemory(hwIdBuf, sizeof(hwIdBuf));
-        if (NT_SUCCESS(WdfFdoInitQueryProperty(DeviceInit, DevicePropertyHardwareID,
-                                               sizeof(hwIdBuf) - sizeof(WCHAR), hwIdBuf, &reqLen))) {
-            ULONG chars = reqLen / sizeof(WCHAR);
-            for (ULONG i = 0; i + 8 <= chars; i++) {
-                if (hwIdBuf[i + 0] == L'A' && hwIdBuf[i + 1] == L'U' &&
-                    hwIdBuf[i + 2] == L'R' && hwIdBuf[i + 3] == L'A' &&
-                    hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
-                    hwIdBuf[i + 6] == L'3' && hwIdBuf[i + 7] == L'8') {
-                    wantIrqs = 2u;
-                    break;
+        static const DEVICE_REGISTRY_PROPERTY kIdProps[] = {
+            DevicePropertyHardwareID,
+            DevicePropertyCompatibleIDs,
+        };
+        for (ULONG p = 0; p < ARRAYSIZE(kIdProps) && wantIrqs < 2u; p++) {
+            WCHAR hwIdBuf[128];
+            ULONG reqLen = 0;
+            RtlZeroMemory(hwIdBuf, sizeof(hwIdBuf));
+            if (NT_SUCCESS(WdfFdoInitQueryProperty(DeviceInit, kIdProps[p],
+                                                   sizeof(hwIdBuf) - sizeof(WCHAR), hwIdBuf, &reqLen))) {
+                ULONG chars = reqLen / sizeof(WCHAR);
+                for (ULONG i = 0; i + 8 <= chars; i++) {
+                    if (hwIdBuf[i + 0] == L'A' && hwIdBuf[i + 1] == L'U' &&
+                        hwIdBuf[i + 2] == L'R' && hwIdBuf[i + 3] == L'A' &&
+                        hwIdBuf[i + 4] == L'6' && hwIdBuf[i + 5] == L'0' &&
+                        hwIdBuf[i + 6] == L'3' && hwIdBuf[i + 7] == L'8') {
+                        wantIrqs = 2u;
+                        break;
+                    }
                 }
             }
         }

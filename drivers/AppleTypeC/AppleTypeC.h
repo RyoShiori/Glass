@@ -96,6 +96,13 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t                  AdtCmnTunableCount;
     AURA_USBC_TUNABLE_TRIPLE *AdtCmnTunables;
 
+    /* T6050 combo-PHY runtime state */
+    BOOLEAN         T6050Usb2Active;
+    BOOLEAN         T6050Usb3Prepared;
+    BOOLEAN         T6050CioPrepared;
+    BOOLEAN         T6050FwRunning;
+    uint8_t        *T6050FwDataSaved;
+
     APPLE_TYPEC_PORT_STATUS Snapshot;
 } APPLE_TYPEC_PORT_STATE, *PAPPLE_TYPEC_PORT_STATE;
 
@@ -128,6 +135,7 @@ typedef struct _APPLE_TYPEC_SOC_PROFILE {
     BOOLEAN     HasLioaAperture;     /* TRUE: 7 mem/port, FALSE: 6 mem/port */
     uint32_t    Usb2HostVbusForce;   /* USB2PHY_SIG bits 0-3 to force in host mode */
     BOOLEAN     PowerOffUsb2WhenIdle; /* TRUE: isolate/reset USB2PHY on OFF and cycle on attach */
+    BOOLEAN     IsT6050ComboPhy;      /* TRUE: T6050 combo-PHY backend (AppleTypeCT6050Phy.h) */
     /* DisplayPort Alt Mode PHY + crossbar configuration */
     BOOLEAN                 SupportsDpAltMode;
     APPLE_TYPEC_DPXBAR_KIND DpXbarKind;
@@ -158,8 +166,10 @@ typedef struct _APPLE_TYPEC_DEVICE_CONTEXT {
     /* Shared MMIO windows from ACPI (\_SB.TYPC) */
     volatile uint8_t *SpmiBase[2];   /* [0]=nub-spmi-a0, [1]=nub-spmi-a1 (dual-bus SoCs) */
     ULONG             SpmiLen[2];
+    PHYSICAL_ADDRESS  PmgrNubPa;
     volatile uint8_t *PmgrNubBase;
     ULONG             PmgrNubLen;
+    PHYSICAL_ADDRESS  PmgrAtcPa;
     volatile uint8_t *PmgrAtcBase;
     ULONG             PmgrAtcLen;
     uint8_t          *HandoffBase;   /* 0x10000 reserved memory ('AUCT') */
