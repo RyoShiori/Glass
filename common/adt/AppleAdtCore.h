@@ -1732,7 +1732,7 @@ AppleAdtQueryAtcPhyDpTunables(
 #define APPLE_ADT_SIO_MAX_DMASHIM     512u
 #define APPLE_ADT_SIO_MAX_DEVTYPE     256u
 #define APPLE_ADT_SIO_MAX_PMGR_PAS    16u
-#define APPLE_ADT_SIO_MAX_DP_PORTS    2u
+#define APPLE_ADT_SIO_MAX_DP_PORTS    4u
 
 typedef struct _APPLE_ADT_SIO_SEGMENT {
     uint64_t Phys;
@@ -1991,7 +1991,7 @@ AppleAdtQuerySioDpAudio(const uint8_t *buf, uint32_t size, APPLE_ADT_SIO_DPAUDIO
     if (out->SioAscPa == 0ULL || out->SioDartPa == 0ULL)
         return 0;
 
-    /* Match each dcpext{0..1} audio phandle to its /arm-io/dp-audio{N} node. */
+    /* Match each dcpext{0..3} audio phandle to its /arm-io/dp-audio{N} node. */
     for (uint32_t s = 0u; s < APPLE_ADT_SIO_MAX_DP_PORTS; ++s) {
         if (out->DcpExtAudioPhandle[s] == 0u)
             continue;

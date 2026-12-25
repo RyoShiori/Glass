@@ -125,6 +125,14 @@ static ULONG AppleMcaPsForCluster(PNTASI_MCA_ADAPTER Adapter, ULONG Cluster)
     }
     if (Adapter->J316s)
         return Cluster < 3u ? NTASI_MCA_J316S_PS_MCA0 + Cluster * 8u : 0;
+    if (Adapter->IsT6031) {
+        switch (Cluster) {
+        case 0: return NTASI_MCA_T6031_PS_MCA0;
+        case 1: return NTASI_MCA_T6031_PS_MCA1;
+        case 2: return NTASI_MCA_T6031_PS_MCA2;
+        default: return 0;
+        }
+    }
     if (Adapter->IsT6030) {
         switch (Cluster) {
         case 0: return NTASI_MCA_T6030_PS_MCA0;
