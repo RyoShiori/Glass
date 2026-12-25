@@ -176,6 +176,7 @@ AppleAdtMapBytesForChip(uint32_t chipId)
     case 0x6031u:
     case 0x6034u:
     case 0x6041u:
+    case 0x8142u:
         return APPLE_ADT_MAP_BYTES_LARGE;
     case 0x6050u:
         return APPLE_ADT_MAP_BYTES_T6050;
