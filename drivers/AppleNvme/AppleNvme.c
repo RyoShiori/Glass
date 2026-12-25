@@ -3775,10 +3775,44 @@ QuiesceForHibernate(
 }
 
 static BOOLEAN
+OwnedSartGrantsArmed(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    uint16_t owned = (uint16_t)(Adapter->Sart.used_entries &
+                                ~Adapter->Sart.protected_entries);
+
+    if (owned == 0u)
+        return FALSE;
+    for (unsigned int entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        ULONGLONG base;
+        ULONGLONG size;
+        UCHAR flags;
+
+        if (!(owned & (uint16_t)(1u << entry)))
+            continue;
+        if (ntasi_sart_runtime_read(&Adapter->Sart, entry, &flags, &base,
+                                    &size) != NTASI_SART_RUNTIME_OK ||
+            flags == 0)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN
 RestartAfterPowerDown(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
     )
 {
+    static const struct ntasi_ans_controller_ops controllerOps = {
+        .read32 = NvmeRead32,
+        .write32 = NvmeWrite32,
+        .dma_read_barrier = DmaBarrier,
+        .dma_write_barrier = DmaBarrier,
+        .service = NvmeService,
+        .synchronize = NULL,
+    };
+    BOOLEAN wasQuiesced = Adapter->HibernateQuiesced != FALSE;
     BOOLEAN cpuRunning = (Adapter->Asc.ops.cpu_read32 != NULL &&
                           ntasi_asc_cpu_running(&Adapter->Asc)) ? TRUE : FALSE;
     BOOLEAN bootOk = (NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS) ==
@@ -3786,13 +3820,12 @@ RestartAfterPowerDown(
     BOOLEAN ownGrantArmed = FALSE;
     enum ntasi_apple_nvme_power_up_action action;
 
-    if (Adapter->Sart.ops.read32 != NULL && Adapter->Pool.PhysicalBase != 0 &&
-        Adapter->Pool.Size != 0) {
-        ownGrantArmed = DumpRegionAlreadyPermitted(Adapter);
+    if (Adapter->Sart.ops.read32 != NULL) {
+        ownGrantArmed = OwnedSartGrantsArmed(Adapter);
     }
 
     action = ntasi_apple_nvme_power_up_action(
-        Adapter->HibernateQuiesced != FALSE,
+        wasQuiesced != FALSE,
         cpuRunning != FALSE, bootOk != FALSE, ownGrantArmed != FALSE);
 
     Adapter->HibernateQuiesced = FALSE;
@@ -3803,14 +3836,22 @@ RestartAfterPowerDown(
         Adapter->NvmeHw != NULL && Adapter->Controller.ops.read32 != NULL) {
         int status;
         ANS_LOG("D0 resume: aborted hibernate detected; restarting NVMe in place\n");
+        /* Pass a separate controllerOps: ntasi_ans_controller_start_variant() zeroes Controller first. */
         status = ntasi_ans_controller_start_variant(
-            &Adapter->Controller, &Adapter->Controller.ops, Adapter->NvmeHw,
+            &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
             Adapter, Adapter->NvmeHw->max_queue_depth, APPLE_NVME_POLL_LIMIT,
             &Adapter->AdminMemory, &Adapter->IoMemory);
         if (status == NTASI_ANS_CONTROLLER_OK) {
             Adapter->HardwareReady = TRUE;
             Adapter->HibernateRestartInPlaceCount++;
             if (!Adapter->CrashDumpMode && Adapter->AsyncSlotCount > 0) {
+                Adapter->Controller.ops.synchronize = NvmeSynchronize;
+                InterlockedExchange(&Adapter->AsyncInFlightCount, 0);
+                InterlockedExchange(&Adapter->AsyncCompHead, 0);
+                InterlockedExchange(&Adapter->AsyncCompTail, 0);
+                InterlockedExchange(&Adapter->AsyncCompDraining, 0);
+                Adapter->AsyncFreeMask = (Adapter->AsyncSlotCount >= 64u) ?
+                                         -1LL : ((1LL << Adapter->AsyncSlotCount) - 1LL);
                 KeMemoryBarrier();
                 InterlockedExchange(&Adapter->AsyncIoActive, 1);
             }
@@ -3820,6 +3861,12 @@ RestartAfterPowerDown(
                 status);
     }
 
+    if (wasQuiesced && ownGrantArmed) {
+        /* Same-boot aborted hibernate fallback: release our old RTKit SART grants before
+         * StartHardware() rescans and would mark them protected. (Cold S4 resume has
+         * ownGrantArmed == FALSE so new-boot firmware grants are untouched.) */
+        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+    }
     Adapter->HibernateFullStartCount++;
     return StartHardware(Adapter);
 }
