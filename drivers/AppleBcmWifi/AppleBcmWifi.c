@@ -1800,6 +1800,20 @@ AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 }
 
+/*
+ * Screen off may stop the poll only where interrupts have proven to arrive.
+ * MEASURED on J416s, where MSI never delivers: with the poll stopped nothing
+ * drains the rings, Wi-Fi goes silent within a second, commands time out and
+ * WiFiCx resets the device until Windows removes the adapter (code 43).
+ */
+static BOOLEAN
+AppleBcmWifiPollPaused(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    return InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 &&
+           InterlockedCompareExchange(&Context->Hardware.InterruptsClaimed, 0,
+                                      0) > 0;
+}
+
 static BOOLEAN
 AppleBcmWifiCanFastPollAtDispatch(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
@@ -1822,8 +1836,7 @@ AppleBcmWifiArmHighResPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 {
     if (!ExAcquireRundownProtection(&Context->PollTimerRundown))
         return;
-    if (!Context->PollStopping &&
-        InterlockedCompareExchange(&Context->DisplayOff, 0, 0) == 0 &&
+    if (!Context->PollStopping && !AppleBcmWifiPollPaused(Context) &&
         Context->HighResPollTimer != NULL)
         (VOID)ExSetTimer(Context->HighResPollTimer, DueTime, 0, NULL);
     ExReleaseRundownProtection(&Context->PollTimerRundown);
@@ -1850,8 +1863,7 @@ AppleBcmWifiResumePollTimerForDisplayOn(
 
     if (!ExAcquireRundownProtection(&Context->PollTimerRundown))
         return;
-    if (!Context->PollStopping &&
-        InterlockedCompareExchange(&Context->DisplayOff, 0, 0) == 0) {
+    if (!Context->PollStopping && !AppleBcmWifiPollPaused(Context)) {
         interval = Context->PollTimerBackedOff ? Context->PollIdleIntervalMs
                                                : Context->PollIntervalMs;
         if (Context->HighResPollTimer != NULL) {
@@ -1907,7 +1919,8 @@ AppleBcmWifiDisplayStateCallback(
             (VOID)AppleBcmWifiHwIoctl(context, APPLE_BCM_WIFI_C_SET_PM,
                                       &pmFast, sizeof(pmFast), NULL, 0, NULL);
         }
-        AppleBcmWifiPausePollTimerForDisplayOff(context);
+        if (AppleBcmWifiPollPaused(context))
+            AppleBcmWifiPausePollTimerForDisplayOff(context);
     } else if (prev != 0 && !context->PollStopping && context->FirmwareReady &&
                context->Hardware.FirmwareRunning) {
         AppleBcmWifiResumePollTimerForDisplayOn(context);
@@ -1932,8 +1945,7 @@ AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
         !ExAcquireRundownProtection(&context->PollTimerRundown)) {
         return;
     }
-    if (context->PollStopping ||
-        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) {
+    if (context->PollStopping || AppleBcmWifiPollPaused(context)) {
         ExReleaseRundownProtection(&context->PollTimerRundown);
         return;
     }
@@ -1958,8 +1970,7 @@ AppleBcmWifiHighResPollCallback(_In_ PEX_TIMER Timer,
             if (context->PollWorkItem != NULL)
                 WdfWorkItemEnqueue(context->PollWorkItem);
         }
-        if (!context->PollStopping &&
-            InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+        if (!context->PollStopping && !AppleBcmWifiPollPaused(context)) {
             if (drained >= 8) {
                 (VOID)InterlockedExchange(&context->PollIdleStreak, 0);
                 dueTime = -1500LL; /* 150 us high-rate A-MPDU burst drain */
@@ -1995,8 +2006,7 @@ AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
     ULONG processed;
     LONG claimed;
 
-    if (context->PollStopping ||
-        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+    if (context->PollStopping || AppleBcmWifiPollPaused(context))
         return;
     (VOID)InterlockedIncrement(&context->PollTicks);
     processed = AppleBcmWifiHwPollService(context);
@@ -2072,8 +2082,7 @@ AppleBcmWifiRunPollTick(PAPPLE_BCM_WIFI_DEVICE_CONTEXT context,
         interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
                                                : context->PollIntervalMs;
     }
-    if (context->PollStopping ||
-        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+    if (context->PollStopping || AppleBcmWifiPollPaused(context))
         return;
 
     if (UseHighRes) {
@@ -2128,7 +2137,7 @@ AppleBcmWifiStartPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         ExReInitializeRundownProtection(&Context->PollTimerRundown);
         Context->PollTimerRundownWaited = FALSE;
     }
-    if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0)
+    if (AppleBcmWifiPollPaused(Context))
         return;
     if (Context->HighResPollTimer != NULL) {
         AppleBcmWifiArmHighResPollTimer(Context, -10000LL);

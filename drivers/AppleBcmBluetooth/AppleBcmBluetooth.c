@@ -1557,6 +1557,15 @@ static const GUID kBcmBtGuidConsoleDisplayState = {
     { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
 };
 
+/* Screen off may stop the drain only where interrupts have proven to arrive;
+ * without them (J416s: MSI never delivers) every HCI command times out. */
+static BOOLEAN
+AppleBcmBtPollPaused(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
+{
+    return InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0 &&
+           InterlockedCompareExchange(&Context->InterruptCount, 0, 0) > 0;
+}
+
 static NTSTATUS
 AppleBcmBtDisplayStateCallback(
     _In_ LPCGUID SettingGuid,
@@ -1580,7 +1589,8 @@ AppleBcmBtDisplayStateCallback(
         return STATUS_SUCCESS;
 
     if (off != 0) {
-        (VOID)WdfTimerStop(context->PollTimer, FALSE);
+        if (AppleBcmBtPollPaused(context))
+            (VOID)WdfTimerStop(context->PollTimer, FALSE);
     } else if (prev != 0 && context->TransportReady &&
                InterlockedCompareExchange(&context->PollStopping, 0, 0) == 0 &&
                context->PollIntervalMs != 0) {
@@ -1606,7 +1616,7 @@ AppleBcmBtStartPollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     if (Context->PollTimer == NULL)
         return;
     InterlockedExchange(&Context->PollStopping, 0);
-    if (InterlockedCompareExchange(&Context->DisplayOff, 0, 0) != 0)
+    if (AppleBcmBtPollPaused(Context))
         return;
     interval = (Context->PollTimerBackedOff && Context->PollIdleIntervalMs != 0)
                    ? Context->PollIdleIntervalMs
@@ -4498,7 +4508,7 @@ AppleBcmBtEvtPollTimer(WDFTIMER Timer)
 
     if (!context->TransportReady ||
         InterlockedCompareExchange(&context->PollStopping, 0, 0) != 0 ||
-        InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0)
+        AppleBcmBtPollPaused(context))
         return;
     (VOID)InterlockedIncrement(&context->PollTicks);
     AppleBcmBtDrainCompletionRings(context, AppleBcmBtDrainSourceTimer);
@@ -4519,7 +4529,7 @@ AppleBcmBtEvtPollTimer(WDFTIMER Timer)
      * their creation-time period regardless of WdfTimerStart's DueTime). */
     if (context->TransportReady &&
         InterlockedCompareExchange(&context->PollStopping, 0, 0) == 0 &&
-        InterlockedCompareExchange(&context->DisplayOff, 0, 0) == 0) {
+        !AppleBcmBtPollPaused(context)) {
         ULONG interval = (context->PollTimerBackedOff &&
                           context->PollIdleIntervalMs != 0)
                              ? context->PollIdleIntervalMs
