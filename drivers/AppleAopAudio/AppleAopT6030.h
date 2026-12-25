@@ -34,7 +34,15 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 #define NTASI_T6030_ASC_PHYS_BASE        0x374400000ULL
 #define NTASI_T6031_ASC_PHYS_BASE        0x2A8400000ULL
 
-/* _CRS window order for J514s / J516c AOPA.asl (ACPI\NTAS0081) */
+/* T8132 (M4) and T6040 / T6041 (M4 Pro / M4 Max) AOP ASC physical bases
+ * (live 27.2 J713/J773g & 26.6.2 J616s/J616c ADTs; Linux t8132.dtsi &
+ * t604x.dtsi). Both use unlocked dart,t8110 + admac (4-window _CRS). Note
+ * T8132 shares 0x390600000ULL with 13-window T8142 and is disambiguated by
+ * memory resource count (4 vs 13). */
+#define NTASI_T8132_AOP_ASC_PHYS_BASE    0x390600000ULL
+#define NTASI_T604X_AOP_ASC_PHYS_BASE    0x510600000ULL
+
+/* _CRS window order for J514s / J516c / M4 AOPA.asl (ACPI\NTAS0081) */
 #define NTASI_T6030_RES_ASC              0u /* T6030: 0x374400000, T6031: 0x2A8400000 */
 #define NTASI_T6030_RES_SRAM             1u /* T6030: 0x374C00000, T6031: 0x2A8C00000 */
 #define NTASI_T6030_RES_DART             2u /* T6030: 0x374818000, T6031: 0x2A8818000 */
