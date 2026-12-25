@@ -30,14 +30,15 @@ typedef struct _NTASI_AOP_ADAPTER NTASI_AOP_ADAPTER, *PNTASI_AOP_ADAPTER;
 
 #define NTASI_T6030_POOL_TAG             '3POA' /* "AOP3" */
 
-/* T6030 / T6031 (M3 Pro / M3 Max) AOP ASC physical base (live ADT /arm-io/aop) */
+/* T6030 / J514s (M3 Pro) and T6031 / J516c (M3 Max) AOP ASC physical bases */
 #define NTASI_T6030_ASC_PHYS_BASE        0x374400000ULL
+#define NTASI_T6031_ASC_PHYS_BASE        0x2A8400000ULL
 
-/* _CRS window order for J514s AOPA.asl (ACPI\NTAS0081) */
-#define NTASI_T6030_RES_ASC              0u /* 0x374400000 (0x6C000)  */
-#define NTASI_T6030_RES_SRAM             1u /* 0x374C00000 (0x1E0000) */
-#define NTASI_T6030_RES_DART             2u /* 0x374818000 (0x4000)   */
-#define NTASI_T6030_RES_ADMAC            3u /* 0x374980000 (0x34000)  */
+/* _CRS window order for J514s / J516c AOPA.asl (ACPI\NTAS0081) */
+#define NTASI_T6030_RES_ASC              0u /* T6030: 0x374400000, T6031: 0x2A8400000 */
+#define NTASI_T6030_RES_SRAM             1u /* T6030: 0x374C00000, T6031: 0x2A8C00000 */
+#define NTASI_T6030_RES_DART             2u /* T6030: 0x374818000, T6031: 0x2A8818000 */
+#define NTASI_T6030_RES_ADMAC            3u /* T6030: 0x374980000, T6031: 0x2A8980000 */
 #define NTASI_T6030_RES_COUNT            4u
 
 #define NTASI_T6030_PAGE_SIZE            0x4000u

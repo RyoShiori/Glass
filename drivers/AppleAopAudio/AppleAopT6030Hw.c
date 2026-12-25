@@ -1898,7 +1898,10 @@ BOOLEAN AppleAopT6030DetectResources(WDFCMRESLIST ResourcesTranslated)
         if (desc->Type != CmResourceTypeMemory && desc->Type != CmResourceTypeMemoryLarge)
             continue;
         (VOID)RtlCmDecodeMemIoResource(desc, &startVal);
-        return (startVal == NTASI_T6030_ASC_PHYS_BASE) ? TRUE : FALSE;
+        return (startVal == NTASI_T6030_ASC_PHYS_BASE ||
+                startVal == NTASI_T6031_ASC_PHYS_BASE)
+                   ? TRUE
+                   : FALSE;
     }
     return FALSE;
 }

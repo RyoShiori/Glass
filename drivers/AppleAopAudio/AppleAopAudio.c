@@ -316,7 +316,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
         return status;
     }
 
-    /* Detect T6030 / J514s (M3 Pro) by its ASC physical base 0x374400000ULL. */
+    /* Detect T6030 / J514s (0x374400000ULL) and T6031 / J516c (0x2A8400000ULL). */
     if (AppleAopT6030DetectResources(ResourcesTranslated)) {
         AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
         status = AppleAopT6030PrepareHardware(adapter, ResourcesTranslated);
