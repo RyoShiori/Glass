@@ -205,6 +205,27 @@
 #define NTASI_MCA_T6031_GPIO_SPEAKER_IRQ    29u
 #define NTASI_MCA_T6031_GPIO_JACK_IRQ       30u
 #define NTASI_MCA_T6031_GPIO_NUB_JACK_RESET 58u
+
+/* M4 family (T8132 / T6040 / T6041) PMGR I2C/SIO offsets and amp/jack GPIOs
+ * verified from live 27.2 J713/J773g & 26.6.2 J616s/J616c ADTs and Linux DTS.
+ * Note: M4 drives speakers via AOP + ADMAC (no AP MCA clusters); these
+ * constants document the verified I2C/GPIO hardware profile for shared code. */
+#define NTASI_MCA_T8132_PMGR_BASE           UINT64_C(0x380700000)
+#define NTASI_MCA_T8132_PS_SIO_CPU          0x268u
+#define NTASI_MCA_T8132_PS_I2C1             0x290u
+#define NTASI_MCA_T8132_PS_I2C2             0x298u
+#define NTASI_MCA_T8132_PS_I2C3             0x2A0u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_SDZ    15u
+#define NTASI_MCA_T8132_GPIO_SPEAKER_IRQ    14u
+
+#define NTASI_MCA_T604X_PMGR_BASE           UINT64_C(0x502280000)
+#define NTASI_MCA_T604X_PS_SIO              0x120u
+#define NTASI_MCA_T604X_PS_SIO_CPU          0x130u
+#define NTASI_MCA_T604X_PS_I2C1             0x158u
+#define NTASI_MCA_T604X_PS_I2C2             0x160u
+#define NTASI_MCA_T604X_PS_I2C3             0x168u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_SDZ    54u
+#define NTASI_MCA_T604X_GPIO_SPEAKER_IRQ    55u
 /* DT startup-delay-us on the SDZ regulator, plus tas2764.c's own 1-2 ms. */
 #define NTASI_MCA_SDZ_SETTLE_US  5000u
 #define NTASI_MCA_RESET_SETTLE_US 2000u
