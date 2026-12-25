@@ -2300,7 +2300,8 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
         put64(q, f + 0x78u, ru->ta_seq.va + 0x190u);
         put32(q, f + 0x80u, (uint32_t)(0u - (uint32_t)f));
         put64(q, f + 0x85u, work + TA_COMPLETION_OFF);
-        put8(q, f + 0x8du, (work_abi == AGXW_G15_WORK_ABI_G15S) ? 0u : 1u);
+        put8(q, f + 0x8du,
+             (uint8_t)((work_abi == AGXW_G15_WORK_ABI_G15S) ? 0u : 1u));
         put32(q, f + 0x94u, 0x40000002u); /* END */
     }
 }

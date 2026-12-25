@@ -153,15 +153,18 @@ intptr_t agxw_read_retention_visit_resolved(
         }
     }
     if (retention->count == retention->capacity) {
+        size_t alloc_capacity;
+
         if (retention->capacity == AGXW_READ_RETENTION_MAX_CAPACITY)
             return AGXW_READ_RETENTION_ERR_CAPACITY;
         new_capacity = retention->capacity * 2u;
         if (new_capacity > AGXW_READ_RETENTION_MAX_CAPACITY)
             new_capacity = AGXW_READ_RETENTION_MAX_CAPACITY;
-        if ((size_t)new_capacity > SIZE_MAX / sizeof(*prepared))
+        alloc_capacity = new_capacity;
+        if (alloc_capacity > SIZE_MAX / sizeof(*prepared))
             return AGXW_READ_RETENTION_ERR_CAPACITY;
         prepared = (uintptr_t *)ops->allocate(
-            context, (size_t)new_capacity * sizeof(*prepared));
+            context, alloc_capacity * sizeof(*prepared));
         if (prepared == NULL)
             return AGXW_READ_RETENTION_ERR_NOMEM;
         memcpy(prepared, entries,

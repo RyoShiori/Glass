@@ -270,6 +270,17 @@ static uint8_t *page_alloc(size_t bytes)
     return p;
 }
 
+static uint8_t *sim_pages[MAX_PAGES];
+static unsigned sim_page_count;
+
+static uint8_t *sim_page_alloc(void)
+{
+    uint8_t *p = page_alloc(PAGE);
+    CHECK(sim_page_count < MAX_PAGES);
+    sim_pages[sim_page_count++] = p;
+    return p;
+}
+
 /* Linux io-pgtable-dart, DART2: paddr = (pte & GENMASK(37,10)) << 4. */
 static uint64_t pte_pa(uint64_t pte)
 {
@@ -403,7 +414,7 @@ static uint64_t carve_cursor;
 
 static uint64_t *carve_table(uint64_t *pa)
 {
-    uint8_t *h = page_alloc(PAGE);
+    uint8_t *h = sim_page_alloc();
     *pa = CARVE_PA + carve_cursor;
     carve_cursor += PAGE;
     map_page(*pa, h);
@@ -454,13 +465,21 @@ static void sim_snapshot_iboot(void)
         memcpy(sim.iboot_leaf_copy[i], sim.iboot_leaf[i], PAGE);
 }
 
-static void sim_reset(const struct scenario *sc)
+static void sim_free(void)
 {
     for (unsigned i = 0; i < sim.alloc_count; i++) {
         free(sim.allocs[i].host);
         free(sim.allocs[i].phys);
     }
+    for (unsigned i = 0; i < sim_page_count; i++)
+        free(sim_pages[i]);
+    sim_page_count = 0;
     memset(&sim, 0, sizeof(sim));
+}
+
+static void sim_reset(const struct scenario *sc)
+{
+    sim_free();
     sim.sc = *sc;
     sim.shown = sim.pending = -1;
     async_head = async_tail = 0;
@@ -470,9 +489,9 @@ static void sim_reset(const struct scenario *sc)
         sim.root[s] = carve_table(&sim.root_pa[s]);
     }
     sim_iboot_maps();
-    map_page(CRASHLOG_PA, page_alloc(PAGE));
-    map_page(OSLOG_PA, page_alloc(PAGE));
-    map_page(OSLOG_PA + PAGE, page_alloc(PAGE));
+    map_page(CRASHLOG_PA, sim_page_alloc());
+    map_page(OSLOG_PA, sim_page_alloc());
+    map_page(OSLOG_PA + PAGE, sim_page_alloc());
     if (sc->busy_arena_stream >= 0)
         sim.root[sc->busy_arena_stream][6] = make_table(CARVE_PA + 0x100000);
     sim_snapshot_iboot();
@@ -1610,7 +1629,7 @@ static void op_release_pages(void *o, struct asi_direct_pages *p)
 
 static int op_allocate_table(void *o, uint64_t **cpu, uint64_t *phys)
 {
-    uint8_t *h = page_alloc(PAGE);
+    uint8_t *h = sim_page_alloc();
 
     (void)o;
     *phys = next_pool_pa();
@@ -4616,6 +4635,7 @@ static void sim_cold_boot(int moved)
     }
     sim_iboot_maps();
     sim_snapshot_iboot();
+    memset(&keep, 0, sizeof(keep));
 }
 
 static void sim_roots(uint64_t *roots[ASI_DIRECT_STREAM_COUNT])
@@ -5533,7 +5553,7 @@ int main(int argc, char **argv)
     run_cold_restart_leftovers();
     run_j313_t8020_contract();
     run_scaled_external_scanout();
-    sim_reset(&linux_0x40);
+    sim_free();
     puts("J813 DCP session: simulated-DCP replay (RTKit WAKE, AFK rings at "
          "0x40/0x80, remote allocator, SET_SHMEM, A401..A412, DART buffers) "
          "passed");

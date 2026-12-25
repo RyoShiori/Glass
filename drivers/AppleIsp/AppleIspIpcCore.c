@@ -466,16 +466,16 @@ bool ntasi_isp_buflist_read_header(const uint8_t *raw, size_t raw_len,
     return true;
 }
 
-static bool isp_buflist_entry_span(size_t raw_len, uint32_t index, size_t *offset)
+static bool isp_buflist_entry_span(size_t raw_len, size_t index, size_t *offset)
 {
     size_t base;
 
-    if ((size_t)index > (SIZE_MAX - NTASI_ISP_BUFLIST_HEADER_SIZE) /
-                            NTASI_ISP_BUFLIST_ENTRY_SIZE)
+    if (index > (SIZE_MAX - NTASI_ISP_BUFLIST_HEADER_SIZE) /
+                    NTASI_ISP_BUFLIST_ENTRY_SIZE)
         return false;
 
     base = NTASI_ISP_BUFLIST_HEADER_SIZE +
-           (size_t)index * NTASI_ISP_BUFLIST_ENTRY_SIZE;
+           index * NTASI_ISP_BUFLIST_ENTRY_SIZE;
     if (base > raw_len || raw_len - base < NTASI_ISP_BUFLIST_ENTRY_SIZE)
         return false;
 

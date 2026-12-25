@@ -394,7 +394,7 @@ static void test_start_sequence(void)
 
     /* Storm replies. */
     CHECK(r_d121->out[0] == 1 && r_d582->out[0] == 1 && r_d000->out[0] == 1 &&
-          r_d206->out[0] == 1 && r_d207->out[0] == 1);
+          r_d100->status == 0 && r_d206->out[0] == 1 && r_d207->out[0] == 1);
     CHECK(get64(r_d003->out) == UINT64_C(0x382720000) &&
           get64(r_d003->out + 8) == UINT64_C(0x3827a4000) &&
           get32(r_d003->out + 16) == 0);
